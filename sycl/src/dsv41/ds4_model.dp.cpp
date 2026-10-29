@@ -4399,7 +4399,29 @@ struct Model::Impl {
                     if (flow_trace)
                         std::fprintf(stderr, "ds4 flow: waiting on ring slot %zu (item %zu, %ds)\n", r, c.n_read,
                                      ++trace_wait_s), std::fflush(stderr);
-                    CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
+                    // [port] a bounded wait: a slot whose kernel never finishes used to hang the process for good
+                    // (SIGTERM is ignored, so only a reboot freed the card).  DS4_RING_WAIT_MS sets the bound; on a
+                    // timeout the run ends with an error naming the slot instead of becoming a zombie.
+                    {
+                        static const int ring_wait_ms = [] {
+                            const char* v = std::getenv("DS4_RING_WAIT_MS");
+                            return v != nullptr ? std::atoi(v) : 180000;
+                        }();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (;;) {   // (poll: this toolchain's sycl::event has no wait_for)
+                            if (c.ring_free[r]->get_info<sycl::info::event::command_execution_status>() ==
+                                sycl::info::event_command_status::complete)
+                                break;
+                            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0).count() > ring_wait_ms) {
+                                err = "the expert ring slot " + std::to_string(r) + " did not finish in " +
+                                      std::to_string(ring_wait_ms) + " ms (a kernel on the device is stuck)";
+                                return false;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
+                    }
                 }
                 const Layer& l = L[(size_t) it.il];
 #if defined(STRATA_METAL)
