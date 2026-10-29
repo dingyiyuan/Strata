@@ -492,3 +492,26 @@ QK/PV as a proven design).
 
 Both switches stay available and off by default: `STRATA_SYCL_DSV41_EXL3_TC` (keep dpct's mma, the default),
 `..._EXPERT_NO_TC` (the F32 dot), `..._EXPERT_HALF2` (the half2 fold, needs `..._EXPERT_NO_TC`).
+
+### 2026-10-30, the same morning: the prompt's experts do not go through `block_gemv` at all
+
+Launch census of one 2K prompt with `DS4_LAUNCH_LOG=1` (every launch names its site):
+
+| site | launches |
+|---|---:|
+| `ds4_iq.dp.cpp:2405` / `:2406` (the `DS4_DQ` dequantize switch) | 4 986 / 1 600 |
+| `ds4_kernels.dp.cpp` (attention, embed, mhc, ...) | 2 289 |
+| `exl3.dp.cpp:2553` (`rows_f16`, the trellis half's dequantize) | 820 |
+| `ds4_gguf.dp.cpp` | 274 |
+| **`exl3.dp.cpp:1896` (`mv_kernel`, where the expert tests of the section above live)** | **0** |
+
+So for this pack (IQ2_XXS / IQ2_XS / IQ1_M) the routed experts are computed by the **IQ kernels in
+`ds4_iq.dp.cpp`** (`x3::set_gate_up`/`set_down` dispatch to them by ggml type), and the `block_gemv` variants the
+sections above measured - dpct mma, F32 dot, half2, kTok 8 vs 16 - are dead code for it.  That is why all of them came
+out within 1% of each other: none of them ran.
+
+What the census does show is where the prompt's launches go: the **dequantize** kernels of the dense half
+(~5 800 launches at 2K, plus every one of them is a full pass over a weight matrix).  That, not the expert inner loop,
+is the next thing to measure: `DS4_DENSE_PROF=1` on the 2K prompt splits the dense half into dequantize and GEMM.
+
+The switches stay (all off by default, no effect on the engine): `..._EXL3_TC`, `..._EXPERT_NO_TC`, `..._EXPERT_HALF2`.

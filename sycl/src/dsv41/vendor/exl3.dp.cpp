@@ -63,7 +63,7 @@ bool win_experts(const WinArgs &a, dpct::queue_ptr s);
 namespace strata::dsv41k::exl3 {
 namespace {
 
-constexpr int kThreads = 256, kWarps = 8;
+// (kThreads / kWarps are set below, with kTok: the port's DS4_EXPERT_NO_TC path makes them 512 / 16)
 constexpr int kCols = 128;                // outputs per block: 8 tiles, one rotation block
 constexpr int kMaxKR = 4096;              // inputs per block at most (mv's split)
 // a routed expert's widths at most (moe_* / win_*: a block streams its inputs through block_gemv's two 128-value chunk
@@ -321,7 +321,15 @@ __dpct_inline__ void chunk_store(float (&v)[4], const float (&s)[4], int lane,
 // activation's sums do not depend on the other columns, so a window's token gets the token path's bits.  The next
 // chunk's tile words are loaded while this one is decoded.  out[c * 128 + i]: activation c's sum for output i.  Ends
 // with a __syncthreads (out complete).
+#if defined(DS4_EXPERT_NO_TC)
+// [port] the F32 path has no MMA to fit, so a block takes 16 activations: one warp each, and the block reads its
+// 128-output x K weight tile once per 16 activations instead of once per 8 (the expert kernels' 3.9-6.6 TFLOPS is
+// that traffic, not the multiply-add: three inner products measured the same).  DS4_EXPERT_HALF2 also lives there.
+constexpr int kTok = 16;  // activations a block takes at once
+#else
 constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
+#endif
+constexpr int kWarps = kTok, kThreads = kTok * 32;
 
 // [port] dpct.hpp defines DPCT_COMPATIBILITY_TEMP (900), so this branch is always taken in the SYCL build and the
 // experts run dpct's mma<16,8,16, half, float> (a joint_matrix the toolchain may well emulate).  DS4_EXPERT_NO_TC
