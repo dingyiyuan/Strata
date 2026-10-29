@@ -152,6 +152,36 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
 // those from part rot on, cyclically - so a group's layers, each its own rot, even out what each member holds):
 // tensor parallel's columns of an FFN or of the head - an even split is what whole / np gave before
+// [port] DS4_DENSE_PROF=1: the dense half's two costs, measured apart - the dequantize to F16 (gg::rows /
+// x3::reconstruct_rows) and the oneMKL GEMM.  The engine's own note says the chunked prompt's dense GEMM is
+// 11.1 s of a 4K prompt "at the library's rate" (5 TFLOPS at this call convention on gfx1151), so where the time
+// goes decides whether to fix the dequantize or the GEMM's shape.
+struct Ds4DenseProf {
+    double deq_ms = 0, gemm_ms = 0;
+    long deq_calls = 0, gemm_calls = 0;
+    double deq_bytes = 0, flop = 0;
+};
+inline Ds4DenseProf& ds4_dense_prof() {
+    static Ds4DenseProf p;
+    return p;
+}
+inline bool ds4_dense_prof_on() {
+    static const bool on = [] { const char* v = std::getenv("DS4_DENSE_PROF"); return v != nullptr && v[0] != '0'; }();
+    return on;
+}
+inline void ds4_prof_print_dense(const char* when) {
+    if (!ds4_dense_prof_on()) return;
+    const Ds4DenseProf& p = ds4_dense_prof();
+    const double tf = p.gemm_ms > 0 ? p.flop / (p.gemm_ms / 1e3) / 1e12 : 0.0;
+    std::fprintf(stderr,
+                 "ds4 dense prof (%s): dequantize %.1f ms in %ld calls (%.2f GB, %.1f GB/s) | gemm %.1f ms in %ld calls "
+                 "(%.2f TFLOPS) | total %.1f ms\n",
+                 when, p.deq_ms, p.deq_calls, p.deq_bytes / 1e9,
+                 p.deq_ms > 0 ? p.deq_bytes / (p.deq_ms / 1e3) / 1e9 : 0.0, p.gemm_ms, p.gemm_calls, tf,
+                 p.deq_ms + p.gemm_ms);
+    std::fflush(stderr);
+}
+
 // [port] DS4_RING_DEVICE=1: the expert ring lives in VRAM and the CPU's reads go through the staging buffers and
 // an async memcpy, the way the CUDA engine does it.  dpct's migration let the ring be USM shared (the CPU preads the
 // weights straight into it): correct, but then the GPU reads every expert over PCIe (8K prompts measured a ~7 GB/s
@@ -3838,16 +3868,28 @@ struct Model::Impl {
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
 #endif
         const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
+        const bool dprof = ds4_dense_prof_on();
         for (int c0 = 0; c0 < m.n; c0 += cols) {
             const int nc = std::min(cols, m.n - c0);
+            const double t_deq0 = dprof ? now_ms() : 0.0;
             if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
             else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            if (dprof) {   // the dequantize is asynchronous: one barrier and a wait make its time its own
+                CK(DPCT_CHECK_ERROR(d.st->ext_oneapi_submit_barrier()));
+                CK(DPCT_CHECK_ERROR(d.st->wait()));
+                Ds4DenseProf& p = ds4_dense_prof();
+                p.deq_ms += now_ms() - t_deq0;
+                ++p.deq_calls;
+                p.deq_bytes += (double) nc * (double) m.ld;   // (a row's bytes times the rows read)
+                p.flop += 2.0 * (double) rows * (double) nc * (double) m.k;
+            }
 #if defined(STRATA_USE_HIP)
             if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
                 strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
                 continue;
 #endif
             const float one = 1.0f;
+            const double t_gemm0 = dprof ? now_ms() : 0.0;
             const int st = DPCT_CHECK_ERROR(dpct::blas::gemm(
                 c.blas, oneapi::mkl::transpose::trans,
                 oneapi::mkl::transpose::nontrans, nc, rows, m.k, &one, c.w16,
@@ -3858,6 +3900,13 @@ struct Model::Impl {
             if (st != 0) {
                 err = "cublasGemmEx: status " + std::to_string((int) st);
                 return false;
+            }
+            if (dprof) {
+                CK(DPCT_CHECK_ERROR(d.st->ext_oneapi_submit_barrier()));
+                CK(DPCT_CHECK_ERROR(d.st->wait()));
+                Ds4DenseProf& p = ds4_dense_prof();
+                p.gemm_ms += now_ms() - t_gemm0;
+                ++p.gemm_calls;
             }
         }
         return true;
