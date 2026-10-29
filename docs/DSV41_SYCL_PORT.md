@@ -443,3 +443,24 @@ around.
 2. **the expert stage's ~1.95 s of waits** (20% of it): staging slots, ring size, io threads - cheap parameters first.
 3. **sparse attention 5.7 s at 8K**: the per-cell score layout of PR #3248, then oneMKL for QK and PV.
 4. **`q_b + rope` 0.79 s at 2K (6%)**: far too much for a dense GEMM at 95 TFLOPS - the dequantize is the suspect.
+
+### Resolution (2026-10-30 00:0x): the VRAM ring is the default, floored at 2048 MB
+
+The ring is now in VRAM by default (`DS4_RING_DEVICE=0` keeps the host window), and a VRAM ring is floored at
+**2048 MB** (208 slots of 10 229 760 bytes) whatever the sizing rule says, because 1014 MB deadlocked once in the copy
+stream.  A ring that does not fit falls back to the host window instead of failing the load.  The copy ordering is
+`flow_pump`'s original barrier for everything the reads land in (the direct flow), and a host wait only for the staging
+copies the CPU performs - the first version waited for every slot and cost the overlap (34.2 s against 30.16 s).
+
+Four consecutive runs at the new defaults, no engine reset:
+
+| prompt | time | tok/s |
+|---|---:|---:|
+| 2K (1996 tokens) | 12.72 s | 156.9 |
+| 8K (7981 tokens) | 29.44 s | 271.1 |
+| 8K again (defaults only, no env) | 29.72 s | 268.5 |
+| 2K again (defaults only, no env) | 12.72 s | 156.9 |
+
+so the copy-engine fix plus the VRAM ring puts the 8K prompt back at its best number (271 tok/s) **and** removes the
+intermittent hang that turned the same prompt into 300+ s.  Nothing about the kernels changed: the next 2x is still
+section 14's list (the expert kernels' 3.9-6.6 TFLOPS, the attention's 5.7 s, the sub-step overhead).
