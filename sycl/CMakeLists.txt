@@ -471,6 +471,7 @@ endif()
 # dpct migration (sycl/src/dsv41/*.dp.cpp) plus the host files upstream ships as they are, and the one engine spelling of
 # a kernel launch (sycl/src/dsv41/ds4_launch.h) becomes a parallel_for.
 option(STRATA_SYCL_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41) for Intel GPUs" ON)
+option(STRATA_SYCL_DSV41_TC "keep the dpct-migrated joint_matrix (XMX) kernels in the dsv41 engine (they are off: STRATA_DSV41_NO_TC=1)" OFF)
 if(STRATA_SYCL_DSV41)
   strata_resolve(_ds4 src/dsv41/ds4_kernels.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_gguf.cu src/dsv41/ds4_tq.cu
                       src/dsv41/ds4_vision.cu src/dsv41/ds4_model.cu
@@ -492,7 +493,7 @@ if(STRATA_SYCL_DSV41)
   target_link_options(strata-dsv41 PRIVATE -qmkl=sequential)
   # the tensor-core expert kernel (nvcuda::wmma -> dpct joint_matrix) is not written for this compiler yet: the plain
   # F32 kernel serves the prompt (same results, slower prompt).  See sycl/tools/port_dsv41_fixes.py.
-  target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1 STRATA_DSV41_NO_TC=1 DS4_BUILD_ID="sycl-port")
+  target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1 $<$<NOT:$<BOOL:${STRATA_SYCL_DSV41_TC}>>:STRATA_DSV41_NO_TC=1> DS4_BUILD_ID="sycl-port")
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 
   # upstream's i-quant expert gate (tests/dsv41/iq_expert_test.cpp): the card's kernels against ggml's decode of the same

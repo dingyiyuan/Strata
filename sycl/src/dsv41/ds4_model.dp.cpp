@@ -12693,9 +12693,11 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err) {
     if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "feed n %d chunk %d chunk_min %d\n", n, p.chunk, p.chunk_min);
     if (p.chunk > 0 && n >= p.chunk_min) {   // a long run - or one the flow could take, if it is the faster path here
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
+        if (ds4_dense_prof_on()) ds4_prof_print_dense("before the prompt");
         const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err)
                                                              : p.feed_windows(tokens, n, logits_rows, err);
         if (ok) p.path_done(now_ms() - t0);
+        ds4_prof_print_dense("after the prompt");
         return ok;
     }
     return p.feed_windows(tokens, n, logits_rows, err);
@@ -12707,6 +12709,7 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && p.pick_path(n)) {   // (the last token rides along; its layers
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
+        ds4_prof_print_dense("after the prompt");
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
