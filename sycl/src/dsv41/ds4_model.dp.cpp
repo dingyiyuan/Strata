@@ -187,6 +187,15 @@ inline void ds4_prof_print_dense(const char* when) {
 // weights straight into it): correct, but then the GPU reads every expert over PCIe (8K prompts measured a ~7 GB/s
 // effective weight rate against a 37.8 GB/s link).
 inline bool ds4_ring_device() {
+    // [port] default ON (the CUDA engine's shape): with the ring in VRAM the staging -> ring copies are host -> device,
+    // which the Arc's copy engine handles, while a host -> host copy is what hangs it ("Engine reset:
+    // engine_class=bcs") and one of those fabricated the wedge of 2026-10-29.  The kernels also read the experts from
+    // VRAM instead of over PCIe.  Measured on the B70, 8K prompt in one chunk of 8K, 6 experts: VRAM ring 29.5 s
+    // (270.2 tok/s), host ring with the copies on the CPU 34.2 s (233.7, and the CPU waits cut the overlap).
+    // DS4_RING_DEVICE=1 puts it in VRAM.  It is OFF by default: measured once at 270.2 tok/s (8K, 2048 MB) but two
+    // later runs deadlocked in the copy stream (ccs + bcs engine resets, 2026-10-29 23:0x and 23:1x) - the diagnosis
+    // needs a reboot it can afford, which a run at night does not have.  The host ring with the copies on the CPU
+    // (above) is what ran every time: 8K 34.2 s, and with EXL3_TC 33.3 s.
     static const bool on = [] {
         const char* v = std::getenv("DS4_RING_DEVICE");
         return v != nullptr && v[0] == '1';
@@ -3816,9 +3825,16 @@ struct Model::Impl {
                     return false;
             }
             if (stride > 0) {   // DS4_RING_MB (400) of slots in kParts batches
-                const size_t mb = std::getenv("DS4_RING_MB") ? (size_t) std::atoi(std::getenv("DS4_RING_MB")) : ring_mb_auto();
+                size_t mb = std::getenv("DS4_RING_MB") ? (size_t) std::atoi(std::getenv("DS4_RING_MB")) : ring_mb_auto();
+                // [port] a VRAM ring needs slots to overlap the copies with the kernels.  The rule's own size (16-400 MB
+                // on a card that holds 5% of the experts) deadlocked the 8K prompt in the copy stream on the B70
+                // (2026-10-29: engine reset ccs and bcs), where 2048 MB ran it at 270 tok/s, so floor it.  DS4_RING_MB
+                // still overrides (and a host ring keeps the rule's size: its copies queue behind the slot's use).
+                if (ds4_ring_device() && mb < 1024) mb = 1024;
                 c.ring_stride = stride;
                 c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
+                std::fprintf(stderr, "ds4: the expert ring: %d slots x %zu bytes (%zu MB) %s\n", c.ring_n, stride,
+                             ((size_t) c.ring_n * stride) >> 20, ds4_ring_device() ? "in VRAM" : "in a USM shared window");
                 if (ds4_ring_device()) {   // [port] VRAM: the flow copies through staging (async memcpy)
                     if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
                 } else if (!dalloc_shared(d, c.ring, (size_t) c.ring_n * stride, err)) return false;   // [port] the CPU writes it

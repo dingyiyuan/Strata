@@ -338,3 +338,108 @@ tools/dsv41/make_engram_stub.py           the sparse all-zero Engram table
 /data/models/dsv41-iq2xxs-pack/           the pack + launch-ds41.sh
 docs/DSV41_SYCL_PORT.md                   this file
 ```
+
+## 14. 2026-10-29 night: the 8K prompt's budget, the copy-engine hang, and what the experts cost
+
+### The budget (B70, page cache warm, 6 experts, one chunk of 8192)
+
+| measurement | time |
+|---|---:|
+| 8K prompt, 6 experts | **30.16 s = 264.66 tok/s** |
+| 8K prompt, 1 expert, attention skipped | **8.27 s = 964.82 tok/s** |
+| 8K prompt, 1 expert | 14.01 s |
+
+so the 30 s is: the base (dense GEMMs, engram, the flow's plumbing, one expert) **8.3 s**, sparse attention **5.7 s**,
+the five extra experts **16.2 s**.  The prompt path does **not** use the CPU lane (flow_layer only calls run_set): the
+streamed experts are computed on the GPU, so the 16.2 s is the expert kernels' own rate.
+
+### The stage table, from the engine's own profiler (`DS4_PROF=1`, 2K prompt, 12.8 s)
+
+```
+experts (incl waits)                  9661.4 ms  76.4%
+sparse attention                      1445.8 ms  11.4%
+q_b + rope                             788.4 ms   6.2%
+ffn mHC + router + sort                281.5 ms   2.2%
+attn rest (q_b, wo_a/b, hc_post)        98.2 ms   0.8%   (attn mHC, projections, compressor+indexer: ~0.24 s)
+shared expert                           91.0 ms   0.7%
+engram                                  47.1 ms   0.4%
+```
+
+and inside the experts: the kernels take 7 711 ms, the rest (~1.95 s, 20% of the stage) is the ring/staging waits.
+
+| expert kernel | type | ms | TFLOPS |
+|---|---|---:|---:|
+| gate+up | IQ2_XXS | 2505.9 | **3.8** |
+| down | IQ2_XXS | 346.2 | 6.5 |
+| gate+up | IQ2_XS | 952.9 | 4.2 |
+| down | IQ2_XS | 170.1 | 6.6 |
+| gate+up | IQ1_M | 2319.0 | 3.9 |
+| down | IQ1_M | 1417.2 | 5.6 |
+
+`vendor/exl3.cu`'s `block_gemv` takes `kTok = 8` activations per block (the MMA's n), so a block reads a 128-column
+tile of the expert's trellis once for 8 rows: 62 FLOP/byte.  At the card's ~450 GB/s that is a 28 TFLOPS ceiling, so the
+kernels are **ALU-bound**, not bandwidth-bound (a 16-wide `kTok` would halve the re-reads and buy little).
+
+`EXL3_TC` (the file's own dpct matrix path, `mma<16,8,16, half, float>`) is now a CMake option
+(`-DSTRATA_SYCL_DSV41_EXL3_TC=ON`, scoped to that one translation unit).  It **compiles for the B70 and runs** - unlike
+the packed-i16 joint_matrix that the backend rejects - but measured 33.3 s against 34.2 s, i.e. ~2.5%: dpct's mma is
+not reaching the XMX units.  Real tensor cores need a hand-written `joint_matrix` (PR #2808's 8x16x16 half/float
+combination) or a oneMKL GEMM per expert.
+
+### The Arc's copy engine hangs on host-only copies (upstream #3248, hit here)
+
+The flow's expert staging buffers are `sycl::malloc_host` and its ring is a USM **shared** window, so every
+staging -> ring memcpy has neither end in device memory.  Queued, those run on the Arc's copy engine, and the kernel log
+shows
+
+```
+xe 0000:03:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs
+```
+
+twice inside ten minutes on a healthy card; the same 8K prompt then took 300+ s instead of 30.  The fix is upstream's
+(conversation_snapshot.cpp: "host-only copies run on the CPU"): `ds4_launch.h` gains `cpu_side/cpu_copy/cpu_copy2d` and
+`flow_pump` copies such a slot itself, waiting for the slot's last use instead of queueing a barrier ahead of the copy.
+`DS4_HOST_COPY=0` restores the queue's path.
+
+Measured, 8K, 6 experts:
+
+| configuration | time | notes |
+|---|---:|---|
+| host ring, queued copies (before) | 30.16 s | hangs: two 200 s timeouts tonight, one bcs reset each |
+| host ring, CPU copies (`DS4_HOST_COPY=1`, default) | **34.2 s** | every run completed; the host wait for `ring_free[r]` costs the overlap |
+| host ring, CPU copies + `EXL3_TC` | 33.3 s | |
+| VRAM ring, 2048 MB (`DS4_RING_DEVICE=1 DS4_RING_MB=2048`) | **29.5 s = 270.24 tok/s** | the best number so far, no reset - but two later runs at a 1014 MB ring deadlocked (ccs + bcs resets) |
+
+So the VRAM ring is the fast shape (and it is the CUDA engine's), but it is **opt-in** until the small-ring deadlock is
+diagnosed: `DS4_RING_DEVICE=1` plus `DS4_RING_MB=2048` reproduces the 270 tok/s, and `ds4_expert_ring_mb` now floors a
+VRAM ring at 1024 MB and prints the slot count and size at load.
+
+### The wedge, again (2026-10-29 21:58)
+
+Four engine runs back to back (each leaving orphaned, never-started jobs behind: `Timedout job ... in no process [-1]`,
+two engine resets) and the following runs all failed at the first allocation with `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY`,
+then
+
+```
+CRITICAL: Xe has declared device 0000:03:00.0 as wedged.
+```
+
+`sycl-ls` lost the Arc (only the UHD 770 was left); a reboot at 22:24 recovered it.  The rules that came out of it:
+**25-30 s between runs**, read `journalctl -k | grep 'Engine reset'` after every run, and stop at the first one rather
+than pushing through.
+
+### Cold page cache is 10x, before any of this
+
+The first 8K prompt of a session ran 300+ s because the expert reads had to come from the NVMe: `cat`ing the four pack
+shards to /dev/null (138 GB) took 85-145 s first, after which the same prompt is 30 s.  Any benchmark (and any first
+prompt in `--serve`) must be warmed first; the engine's own read rate from the page cache is what the flow is designed
+around.
+
+### Where the next 2x is
+
+1. **expert kernels, 7.7 s of 12.8 s at 2K** - 3.9-6.6 TFLOPS at a 28 TFLOPS bandwidth ceiling: the win is fewer
+   instructions per MAC (a `half2` inner loop: an fp16 accumulator, a numerics change to be measured against the F32
+   path) or real XMX hand-written `joint_matrix`.
+2. **the expert stage's ~1.95 s of waits** (20% of it): staging slots, ring size, io threads - cheap parameters first.
+3. **sparse attention 5.7 s at 8K**: the per-cell score layout of PR #3248, then oneMKL for QK and PV.
+4. **`q_b + rope` 0.79 s at 2K (6%)**: far too much for a dense GEMM at 95 TFLOPS - the dequantize is the suspect.
