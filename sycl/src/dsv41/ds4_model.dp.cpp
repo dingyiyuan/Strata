@@ -4606,12 +4606,13 @@ struct Model::Impl {
             // the Arc's copy engine, which hung on it and reset the card (ds4_launch.h carries the numbers).
             // The CPU writes such a slot itself, so its last use has to be finished here rather than by a
             // barrier queued ahead of the copy.  DS4_HOST_COPY=0: the queue's path, for the A/B.
-            const bool hc = ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&
+            // (the slot's last use, as an ordering of the copy stream - the direct flow, whose reads land in the slot
+            // itself, needs exactly this and nothing more: waiting for it on the CPU here stalls the pump thread)
+            if (c.n_dma >= R) CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
+            const bool hc = !it.direct && ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&
                             ds4_port::cpu_side(it.src[0]) && ds4_port::cpu_side(it.src[2]);
-            if (c.n_dma >= R) {
-                if (hc) CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
-                else CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
-            }
+            if (hc && c.n_dma >= R)
+                CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));   // (a host write is not ordered by the barrier)
             if (it.direct) {   // (already in the slot)
                 /*
                 DPCT1024:327: The original code returned the error code that was

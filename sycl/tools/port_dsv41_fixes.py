@@ -484,18 +484,13 @@ def step_min_term():
 def step_flow_host_copy():
     """The prompt flow's staging -> ring copies have neither end in device memory: on this driver the Arc's copy
     engine hangs on such copies ("Engine reset: engine_class=bcs"; upstream Niko1221/Strata#3248 fixes the same
-    hang).  Copy those on the CPU, after the slot's last use.  DS4_HOST_COPY=0 restores the queue's path."""
+    hang).  Copy those on the CPU, after the slot's last use; the direct flow (reads landing in the slot) keeps the
+    copy stream's barrier, because waiting for it on the CPU there stalls the pump thread (8K prompt 34.2 -> 30.2 s).
+    DS4_HOST_COPY=0 restores the queue's path."""
     p = DS4 / "ds4_model.dp.cpp"
     s = p.read_text()
     if "ds4_port::host_copy_on()" in s:
         return False
-    # 1. the barrier that ordered the copy stream against the slot's last use moves below the hc test
-    old_barrier = ("            if (c.n_dma >= R) CK(DPCT_CHECK_ERROR(\n"
-                   "                (c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));\n")
-    if old_barrier not in s:
-        return False
-    s = s.replace(old_barrier, "", 1)
-    # 2. after the layout is known: is this copy host-only, and the wait / barrier it needs
     anchor = "            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;\n            if (it.direct) {"
     if anchor not in s:
         return False
@@ -503,17 +498,16 @@ def step_flow_host_copy():
         "            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;\n"
         "            // [port] a copy with neither end in device memory (staging buffers -> a USM-shared ring) runs on\n"
         "            // the Arc's copy engine, which hung on it and reset the card (ds4_launch.h carries the numbers).\n"
-        "            // The CPU writes such a slot itself, so its last use has to be finished here rather than by a\n"
-        "            // barrier queued ahead of the copy.  DS4_HOST_COPY=0: the queue's path, for the A/B.\n"
-        "            const bool hc = ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&\n"
+        "            // The direct flow (the reads land in the slot) keeps the copy stream's barrier, which is already\n"
+        "            // queued above: waiting for it on the CPU here stalls the pump thread.  A host copy cannot rely on\n"
+        "            // that barrier, so it waits here instead.  DS4_HOST_COPY=0: the queue's path, for the A/B.\n"
+        "            const bool hc = !it.direct && ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&\n"
         "                            ds4_port::cpu_side(it.src[0]) && ds4_port::cpu_side(it.src[2]);\n"
-        "            if (c.n_dma >= R) {\n"
-        "                if (hc) CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));\n"
-        "                else CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));\n"
-        "            }\n"
+        "            if (hc && c.n_dma >= R)\n"
+        "                CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));   // (not ordered by the barrier)\n"
         "            if (it.direct) {")
     s = s.replace(anchor, note, 1)
-    # 3. the two row parts of the expert
+    # the two row parts of the expert
     old_loop = "            for (int p = 0; p < 2; ++p)\n"
     if old_loop not in s:
         return False
@@ -528,7 +522,7 @@ def step_flow_host_copy():
     if old_rows not in s:
         return False
     s = s.replace(old_rows, old_rows + "            }\n", 1)
-    # 4. the down matrix: the pitched one (a tensor-parallel member), then the plain one
+    # the down matrix: the pitched one (a tensor-parallel member), then the plain one
     old_2d = ("                CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(\n"
               "                    dst + lay.trellis[2], dh, it.src[2] + (size_t)it.mi * dh,\n"
               "                    dr, dh, (size_t)g.dim, dpct::host_to_device, *(c.cs))));")
@@ -537,7 +531,7 @@ def step_flow_host_copy():
     s = s.replace(old_2d,
                   "                if (hc) ds4_port::cpu_copy2d(dst + lay.trellis[2], dh, it.src[2] + (size_t) it.mi * dh,\n"
                   "                                            dr, dh, (size_t) g.dim);\n"
-                  "                else " + old_2d.lstrip()[0:] + "", 1)
+                  "                else " + old_2d.lstrip(), 1)
     old_p2 = ("                CK(DPCT_CHECK_ERROR(c.cs->memcpy(\n"
               "                    dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2))));")
     if old_p2 not in s:
