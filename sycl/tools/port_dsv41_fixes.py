@@ -543,6 +543,103 @@ def step_flow_host_copy():
     return True
 
 
+def step_expert_half2():
+    """DS4_EXPERT_HALF2: the expert kernel's inner product as two half2 FMAs folded into F32 once per 128 inputs,
+    instead of 4 half->float conversions and 8 F32 FMAs (the B70's expert kernels are ALU-bound: 3.9-6.6 TFLOPS)."""
+    p = DS4 / "vendor/exl3.dp.cpp"
+    s = p.read_text()
+    if "DS4_EXPERT_HALF2" in s:
+        return False
+    # the include the intrinsic lives in
+    inc_anchor = '#include "../ds4_launch.h" // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal'
+    if inc_anchor in s and "ext/intel/math" not in s:
+        s = s.replace(inc_anchor, inc_anchor + '\n#if defined(DS4_EXPERT_HALF2)\n'
+                                 '#include <sycl/ext/intel/math.hpp>   // [port] hfma2, the expert kernel\'s half2 path\n#endif', 1)
+    # the accumulators
+    acc_anchor = """    float acc[kTok][2];
+#pragma unroll
+    for (int cc = 0; cc < kTok; ++cc) acc[cc][0] = acc[cc][1] = 0.0f;
+#endif"""
+    if acc_anchor not in s:
+        return False
+    s = s.replace(acc_anchor, acc_anchor.replace("#endif",
+        "#if defined(DS4_EXPERT_HALF2)\n"
+        "    // [port] per-128-input half2 partials: the products of four weights and four activations as two half2 FMAs\n"
+        "    sycl::half2 hacc[kTok][2];\n"
+        "#endif\n"
+        "#endif"), 1)
+    # zero them each chunk
+    q_anchor = """    for (int q = 0; q < nq; ++q) {
+        sycl::half *xq = sm.xb + (q & 1) * (kTok * kCols);"""
+    if q_anchor not in s:
+        return False
+    s = s.replace(q_anchor, q_anchor + """
+#if defined(DS4_EXPERT_HALF2)
+#pragma unroll
+        for (int cc = 0; cc < kTok; ++cc) hacc[cc][0] = hacc[cc][1] = sycl::half2(0.0f);
+#endif""", 1)
+    # the inner product
+    dot_anchor = """            float v[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 d = __half22float2(u2h(f[i]));"""
+    if dot_anchor not in s:
+        return False
+    s = s.replace(dot_anchor, """#if defined(DS4_EXPERT_HALF2)
+            // (row g: f[0], f[1]; row g + 8: f[2], f[3]; the activations 2t, 2t+1 and 2t+8, 2t+9 as two half2 loads)
+            const sycl::half2 w01 = u2h(f[0]), w89 = u2h(f[1]), w01b = u2h(f[2]), w89b = u2h(f[3]);
+#pragma unroll
+            for (int cc = 0; cc < kTok; ++cc)
+                if (cc < nc) {
+                    const uint32_t *xp = reinterpret_cast<const uint32_t *>(xq + cc * kCols + s * 16 + 2 * t);
+                    const sycl::half2 xa = u2h(xp[0]), xb2 = u2h(xp[4]);
+                    hacc[cc][0] = sycl::ext::intel::math::hfma2(w89, xb2,
+                                       sycl::ext::intel::math::hfma2(w01, xa, hacc[cc][0]));
+                    hacc[cc][1] = sycl::ext::intel::math::hfma2(w89b, xb2,
+                                       sycl::ext::intel::math::hfma2(w01b, xa, hacc[cc][1]));
+                }
+#else
+""" + dot_anchor, 1)
+    tail_anchor = """                    acc[cc][0] = dot4_acc(acc[cc][0], v, x0, x1, x2, x3);
+                    acc[cc][1] = dot4_acc(acc[cc][1], v + 4, x0, x1, x2, x3);
+                }
+#endif"""
+    if tail_anchor not in s:
+        return False
+    s = s.replace(tail_anchor, """                    acc[cc][0] = dot4_acc(acc[cc][0], v, x0, x1, x2, x3);
+                    acc[cc][1] = dot4_acc(acc[cc][1], v + 4, x0, x1, x2, x3);
+                }
+#endif
+#endif""", 1)
+    # fold once per chunk
+    s_anchor = """#pragma unroll
+        for (int s = 0; s < 8; ++s)
+#pragma unroll
+            for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
+    }"""
+    if s_anchor not in s:
+        return False
+    s = s.replace(s_anchor, """#if defined(DS4_EXPERT_HALF2)
+#pragma unroll
+        for (int cc = 0; cc < kTok; ++cc) {   // the two lanes of each row's partials, summed into F32
+            if (cc >= nc) continue;
+            const float2 d0 = __half22float2(hacc[cc][0]), d1 = __half22float2(hacc[cc][1]);
+            acc[cc][0] = __fadd_rn(acc[cc][0], __fadd_rn(d0.x, d0.y));
+            acc[cc][1] = __fadd_rn(acc[cc][1], __fadd_rn(d1.x, d1.y));
+        }
+#endif
+""" + s_anchor, 1)
+    # the file's own TC condition always holds (dpct.hpp defines DPCT_COMPATIBILITY_TEMP 900): make it switchable
+    tc_old = ('#if !defined(STRATA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&            \\\n'
+              '    DPCT_COMPATIBILITY_TEMP >= 800\n#define EXL3_TC 1\n#endif')
+    if tc_old in s:
+        s = s.replace(tc_old, '#if !defined(STRATA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&            \\\n'
+                               '    DPCT_COMPATIBILITY_TEMP >= 800 && !defined(DS4_EXPERT_NO_TC)\n'
+                               '#define EXL3_TC 1\n#endif', 1)
+    p.write_text(s)
+    return True
+
+
 def main() -> int:
     print("1. ds4_launch.h          :", "written" if step_launch() else "already there")
     print("2. dpct/util.hpp         :", "patched" if step_dpct_util() else "already patched")
@@ -557,6 +654,7 @@ def main() -> int:
     print("11. host allocation free :", "fixed" if step_host_free() else "already fixed")
     print("12. the K-quant min term:", "fixed" if step_min_term() else "already fixed")
     print("13. the flow's host-only copies:", "cpu" if step_flow_host_copy() else "already on the cpu")
+    print("14. expert kernel half2   :", "on" if step_expert_half2() else "already there")
     return 0
 
 

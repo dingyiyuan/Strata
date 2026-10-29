@@ -471,6 +471,8 @@ endif()
 # dpct migration (sycl/src/dsv41/*.dp.cpp) plus the host files upstream ships as they are, and the one engine spelling of
 # a kernel launch (sycl/src/dsv41/ds4_launch.h) becomes a parallel_for.
 option(STRATA_SYCL_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41) for Intel GPUs" ON)
+option(STRATA_SYCL_DSV41_EXPERT_NO_TC "the expert kernel keeps the F32 dot product instead of dpct's mma (DS4_EXPERT_NO_TC): for the A/B" OFF)
+option(STRATA_SYCL_DSV41_EXPERT_HALF2 "the expert kernel's inner product as half2 FMAs folded into F32 per 128 inputs (DS4_EXPERT_HALF2)" OFF)
 option(STRATA_SYCL_DSV41_EXL3_TC "the expert path's dpct matrix path (mma 16x8x16, half in / float out: the B70's XMX) instead of its F32 cores" OFF)
 option(STRATA_SYCL_DSV41_TC "keep the dpct-migrated joint_matrix (XMX) kernels in the dsv41 engine (they are off: STRATA_DSV41_NO_TC=1)" OFF)
 if(STRATA_SYCL_DSV41)
@@ -496,8 +498,17 @@ if(STRATA_SYCL_DSV41)
   # F32 kernel serves the prompt (same results, slower prompt).  See sycl/tools/port_dsv41_fixes.py.
   target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1 $<$<NOT:$<BOOL:${STRATA_SYCL_DSV41_TC}>>:STRATA_DSV41_NO_TC=1> DS4_BUILD_ID="sycl-port")
   # EXL3_TC is read only in vendor/exl3.cu, so the option costs one translation unit rather than the whole target
+  # (strata_resolve hands the target the migrated .dp.cpp by its absolute path: a property on the .cu name, or on a
+  # relative path, never matches it - the first version of these two options therefore built the same binary)
+  set(_ds4_exl3 ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/vendor/exl3.dp.cpp)
+  if(STRATA_SYCL_DSV41_EXPERT_NO_TC)
+    set_property(SOURCE ${_ds4_exl3} APPEND PROPERTY COMPILE_DEFINITIONS "DS4_EXPERT_NO_TC=1")
+  endif()
+  if(STRATA_SYCL_DSV41_EXPERT_HALF2)
+    set_property(SOURCE ${_ds4_exl3} APPEND PROPERTY COMPILE_DEFINITIONS "DS4_EXPERT_HALF2=1")
+  endif()
   if(STRATA_SYCL_DSV41_EXL3_TC)
-    set_source_files_properties(src/dsv41/vendor/exl3.cu PROPERTIES COMPILE_DEFINITIONS "EXL3_TC=1")
+    set_property(SOURCE ${_ds4_exl3} APPEND PROPERTY COMPILE_DEFINITIONS "EXL3_TC=1")
   endif()
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 

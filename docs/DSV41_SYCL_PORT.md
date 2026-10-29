@@ -464,3 +464,31 @@ Four consecutive runs at the new defaults, no engine reset:
 so the copy-engine fix plus the VRAM ring puts the 8K prompt back at its best number (271 tok/s) **and** removes the
 intermittent hang that turned the same prompt into 300+ s.  Nothing about the kernels changed: the next 2x is still
 section 14's list (the expert kernels' 3.9-6.6 TFLOPS, the attention's 5.7 s, the sub-step overhead).
+
+### 2026-10-30 morning: the expert kernel's inner product is not its bottleneck
+
+`dpct.hpp` defines `DPCT_COMPATIBILITY_TEMP (900)`, so `vendor/exl3.cu`'s own condition
+(`DPCT_COMPATIBILITY_TEMP >= 800`) has always been true in this port: the experts run **dpct's
+`mma<16, 8, 16, half, float>`**, not the F32 dot product below it.  The two CMake options of section 14 never took
+effect - `strata_resolve` hands the target the migrated `.dp.cpp` by absolute path, so a property set on the `.cu`
+name (or on a relative path) never matched, and both "variants" were the same binary.  That is now fixed
+(`set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/vendor/exl3.dp.cpp ...)`) and the F32 branch is ported to
+SYCL (dpct's `__device__`/`__fmul_rn`/`__half22float2`/`__shfl_xor_sync` spellings that had never been compiled).
+
+Three inner products, measured on the same 2K prompt and the same binary layout (`2K` = one chunk of 1996 tokens):
+
+| expert inner product | 2K | 8K |
+|---|---:|---:|
+| dpct `mma<16,8,16, half, float>` (the default, `EXL3_TC` was always on) | 12.72 s | 29.44 / 29.72 s |
+| F32 dot product (`-DSTRATA_SYCL_DSV41_EXPERT_NO_TC=ON`) | 12.80 s | - |
+| F32 + half2 FMAs folded once per 128 inputs (`..._EXPERT_HALF2=ON`) | 12.67 s | 29.54 s |
+
+All three land within 1%.  So the expert kernels' 3.9-6.6 TFLOPS is **not** the multiply-add: the time is in the
+trellis tile loads and the per-128-input staging/barriers around them (each block reads a 128-output x K-input tile of
+the expert once per 8 activations, `kTok = 8`).  The next experiment is therefore the traffic one - `kTok = 16` - which
+needs `kWarps = 16` (512 threads a block) and touches every launch dim in that file; and the alternative is to leave the
+expert kernel alone and go at the attention (5.7 s of the 8K prompt, with PR #3248's per-cell scores and oneMKL for
+QK/PV as a proven design).
+
+Both switches stay available and off by default: `STRATA_SYCL_DSV41_EXL3_TC` (keep dpct's mma, the default),
+`..._EXPERT_NO_TC` (the F32 dot), `..._EXPERT_HALF2` (the half2 fold, needs `..._EXPERT_NO_TC`).

@@ -23,6 +23,9 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "../ds4_launch.h" // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
+#if defined(DS4_EXPERT_HALF2)
+#include <sycl/ext/intel/math.hpp>   // [port] hfma2, the expert kernel's half2 path
+#endif
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -320,15 +323,20 @@ __dpct_inline__ void chunk_store(float (&v)[4], const float (&s)[4], int lane,
 // with a __syncthreads (out complete).
 constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 
+// [port] dpct.hpp defines DPCT_COMPATIBILITY_TEMP (900), so this branch is always taken in the SYCL build and the
+// experts run dpct's mma<16,8,16, half, float> (a joint_matrix the toolchain may well emulate).  DS4_EXPERT_NO_TC
+// keeps the F32 dot product the CUDA build takes below compute capability 8 (and DS4_EXPERT_HALF2's half2 variant).
 #if !defined(STRATA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&            \
-    DPCT_COMPATIBILITY_TEMP >= 800
+    DPCT_COMPATIBILITY_TEMP >= 800 && !defined(DS4_EXPERT_NO_TC)
 #define EXL3_TC 1
 #endif
 
 #if !defined(EXL3_TC)
 // a lane's 4 weights of one column times the activation's 4 inputs, added to a (the CUDA-core product)
-__device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
-    return __fadd_rn(a, __fmaf_rn(v[3], x3, __fmaf_rn(v[2], x2, __fmaf_rn(v[1], x1, __fmul_rn(v[0], x0)))));
+// [port] the CUDA spellings stay out of the SYCL build (this branch only compiled below compute capability 8, which
+// the port never was): one product, then three fused multiply-adds, as on CUDA.
+__dpct_inline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
+    return a + sycl::fma(v[3], x3, sycl::fma(v[2], x2, sycl::fma(v[1], x1, v[0] * x0)));
 }
 #else
 __dpct_inline__ void mma_f32(float (&c)[4], uint32_t a0, uint32_t a1,
@@ -474,9 +482,17 @@ inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
     float acc[kTok][2];
 #pragma unroll
     for (int cc = 0; cc < kTok; ++cc) acc[cc][0] = acc[cc][1] = 0.0f;
+#if defined(DS4_EXPERT_HALF2)
+    // [port] per-128-input half2 partials: the products of four weights and four activations as two half2 FMAs
+    sycl::half2 hacc[kTok][2];
+#endif
 #endif
     for (int q = 0; q < nq; ++q) {
         sycl::half *xq = sm.xb + (q & 1) * (kTok * kCols);
+#if defined(DS4_EXPERT_HALF2)
+#pragma unroll
+        for (int cc = 0; cc < kTok; ++cc) hacc[cc][0] = hacc[cc][1] = sycl::half2(0.0f);
+#endif
         if (rot) chunk_store(xv, xs4, lane, xq + warp * kCols);
         /*
         DPCT1118:208: SYCL group functions and algorithms must be encountered in
@@ -506,24 +522,49 @@ inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
             // A: rows (outputs) g / g + 8, columns (inputs) 2t.. / 2t + 8..: steps 0,1 / 4,5 / 2,3 / 6,7
             mma_f32(c, f[0], f[2], f[1], f[3], b0, b1);
 #else
+#if defined(DS4_EXPERT_HALF2)
+            // (row g: f[0], f[1]; row g + 8: f[2], f[3]; the activations 2t, 2t+1 and 2t+8, 2t+9 as two half2 loads)
+            const sycl::half2 w01 = u2h(f[0]), w89 = u2h(f[1]), w01b = u2h(f[2]), w89b = u2h(f[3]);
+#pragma unroll
+            for (int cc = 0; cc < kTok; ++cc)
+                if (cc < nc) {
+                    const uint32_t *xp = reinterpret_cast<const uint32_t *>(xq + cc * kCols + s * 16 + 2 * t);
+                    const sycl::half2 xa = u2h(xp[0]), xb2 = u2h(xp[4]);
+                    hacc[cc][0] = sycl::ext::intel::math::hfma2(w89, xb2,
+                                       sycl::ext::intel::math::hfma2(w01, xa, hacc[cc][0]));
+                    hacc[cc][1] = sycl::ext::intel::math::hfma2(w89b, xb2,
+                                       sycl::ext::intel::math::hfma2(w01b, xa, hacc[cc][1]));
+                }
+#else
             float v[8];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 d = __half22float2(u2h(f[i]));
-                v[2 * i] = d.x;
-                v[2 * i + 1] = d.y;
+            for (int i = 0; i < 4; ++i) {   // [port] dpct's half2 -> float2, the spelling the rest of this file uses
+                const sycl::float2 d = u2h(f[i]).convert<float, sycl::rounding_mode::automatic>();
+                v[2 * i] = d.x();
+                v[2 * i + 1] = d.y();
             }
 #pragma unroll
             for (int cc = 0; cc < kTok; ++cc)
                 if (cc < nc) {
-                    const __half* xr = xq + cc * kCols + s * 16 + 2 * t;
-                    const float x0 = __half2float(xr[0]), x1 = __half2float(xr[1]);
-                    const float x2 = __half2float(xr[8]), x3 = __half2float(xr[9]);
+                    const sycl::half* xr = xq + cc * kCols + s * 16 + 2 * t;
+                    const float x0 = (float) xr[0], x1 = (float) xr[1];
+                    const float x2 = (float) xr[8], x3 = (float) xr[9];
                     acc[cc][0] = dot4_acc(acc[cc][0], v, x0, x1, x2, x3);
                     acc[cc][1] = dot4_acc(acc[cc][1], v + 4, x0, x1, x2, x3);
                 }
 #endif
+#endif
         }
+#if defined(DS4_EXPERT_HALF2)
+#pragma unroll
+        for (int cc = 0; cc < kTok; ++cc) {   // the two lanes of each row's partials, summed into F32
+            if (cc >= nc) continue;
+            const sycl::float2 d0 = hacc[cc][0].convert<float, sycl::rounding_mode::automatic>();
+            const sycl::float2 d1 = hacc[cc][1].convert<float, sycl::rounding_mode::automatic>();
+            acc[cc][0] = acc[cc][0] + (d0.x() + d0.y());
+            acc[cc][1] = acc[cc][1] + (d1.x() + d1.y());
+        }
+#endif
 #pragma unroll
         for (int s = 0; s < 8; ++s)
 #pragma unroll
@@ -547,8 +588,11 @@ inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
         if (cc < nc) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                acc[cc][h] += __shfl_xor_sync(0xffffffffu, acc[cc][h], 1);
-                acc[cc][h] += __shfl_xor_sync(0xffffffffu, acc[cc][h], 2);
+                // [port] the 4 lanes of a g exchange their partial sums (dpct's spelling of __shfl_xor_sync)
+                acc[cc][h] += dpct::experimental::permute_sub_group_by_xor(
+                    0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), acc[cc][h], 1);
+                acc[cc][h] += dpct::experimental::permute_sub_group_by_xor(
+                    0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), acc[cc][h], 2);
             }
             if (t == 0) {
                 sm.out[cc * kCols + o] = acc[cc][0];
