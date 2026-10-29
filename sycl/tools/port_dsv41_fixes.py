@@ -80,6 +80,34 @@ inline bool launch_skipped(const char *file, int line) {
     }
     return false;
 }
+// [port] A queued copy with neither end in device memory runs on the Arc's copy engine (engine_class=bcs). On this
+// driver that engine has hung on such copies: the kernel log shows "Engine reset: engine_class=bcs" and every later
+// transfer crawls (measured on the B70, 2026-10-29: two resets inside ten minutes, and the same 8K prompt then took
+// 300+ s where it takes 30).  Upstream hit it too and fixed it the same way (Niko1221/Strata#3248,
+// conversation_snapshot.cpp: "host-only copies run on the CPU").  DS4_HOST_COPY=0 keeps the queue's path for the A/B.
+inline bool host_copy_on() {
+    static const bool v = [] {
+        const char *e = std::getenv("DS4_HOST_COPY");
+        return e == nullptr || e[0] != '0';
+    }();
+    return v;
+}
+// USM host, USM shared and unknown (a pageable mmap: the model's files) are all read and written by the CPU.
+inline bool cpu_side(const void *p) {
+    const sycl::usm::alloc t = sycl::get_pointer_type(p, dpct::get_in_order_queue().get_context());
+    return t == sycl::usm::alloc::host || t == sycl::usm::alloc::shared || t == sycl::usm::alloc::unknown;
+}
+inline bool cpu_copy(void *dst, const void *src, size_t n) {
+    if (!host_copy_on() || !cpu_side(dst) || !cpu_side(src)) return false;
+    std::memcpy(dst, src, n);
+    return true;
+}
+// (dpct::async_dpct_memcpy's pitched form: h rows of w bytes)
+inline bool cpu_copy2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t w, size_t h) {
+    if (!host_copy_on() || !cpu_side(dst) || !cpu_side(src)) return false;
+    for (size_t i = 0; i < h; ++i) std::memcpy((char *) dst + i * dpitch, (const char *) src + i * spitch, w);
+    return true;
+}
 }  // namespace ds4_port
 
 template <class... KA, class... CA>
@@ -93,12 +121,12 @@ inline void strata_ds4_launch_at(const char *file, int line,
     if (ds4_port::launch_log()) {
         std::fprintf(stderr, "ds4 launch %s:%d grid=%u,%u,%u block=%u,%u,%u shared=%zu", file, line, grid.x, grid.y,
                      grid.z, block.x, block.y, block.z, shared);
-        std::fputc('\n', stderr);
+        std::fputc('\\n', stderr);
         std::fflush(stderr);
     }
     if (ds4_port::launch_skipped(file, line)) {
         std::fprintf(stderr, "ds4 launch SKIPPED at %s:%d (DS4_SKIP_LAUNCH)", file, line);
-        std::fputc('\n', stderr);
+        std::fputc('\\n', stderr);
         return;
     }
     dpct::kernel_launcher::launch(kernel, grid, block, (unsigned int)shared, stream,
@@ -110,7 +138,7 @@ inline void strata_ds4_launch_at(const char *file, int line,
             q.wait_and_throw();
         } catch (const sycl::exception &e) {
             std::fprintf(stderr, "ds4 launch failed at %s:%d: %s", file, line, e.what());
-            std::fputc('\n', stderr);
+            std::fputc('\\n', stderr);
             std::exit(3);
         }
     }
@@ -155,7 +183,7 @@ inline void strata_ds4_launch_at(const char* file, int line, void (*kernel)(KA..
     if (check) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess)
-            std::fprintf(stderr, "ds4 launch failed at %s:%d: %s (grid %u,%u,%u block %u,%u,%u shared %zu)\n", file, line,
+            std::fprintf(stderr, "ds4 launch failed at %s:%d: %s (grid %u,%u,%u block %u,%u,%u shared %zu)\\n", file, line,
                          cudaGetErrorString(e), grid.x, grid.y, grid.z, block.x, block.y, block.z, shared);
     }
 }
@@ -453,6 +481,74 @@ def step_min_term():
     return True
 
 
+def step_flow_host_copy():
+    """The prompt flow's staging -> ring copies have neither end in device memory: on this driver the Arc's copy
+    engine hangs on such copies ("Engine reset: engine_class=bcs"; upstream Niko1221/Strata#3248 fixes the same
+    hang).  Copy those on the CPU, after the slot's last use.  DS4_HOST_COPY=0 restores the queue's path."""
+    p = DS4 / "ds4_model.dp.cpp"
+    s = p.read_text()
+    if "ds4_port::host_copy_on()" in s:
+        return False
+    # 1. the barrier that ordered the copy stream against the slot's last use moves below the hc test
+    old_barrier = ("            if (c.n_dma >= R) CK(DPCT_CHECK_ERROR(\n"
+                   "                (c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));\n")
+    if old_barrier not in s:
+        return False
+    s = s.replace(old_barrier, "", 1)
+    # 2. after the layout is known: is this copy host-only, and the wait / barrier it needs
+    anchor = "            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;\n            if (it.direct) {"
+    if anchor not in s:
+        return False
+    note = (
+        "            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;\n"
+        "            // [port] a copy with neither end in device memory (staging buffers -> a USM-shared ring) runs on\n"
+        "            // the Arc's copy engine, which hung on it and reset the card (ds4_launch.h carries the numbers).\n"
+        "            // The CPU writes such a slot itself, so its last use has to be finished here rather than by a\n"
+        "            // barrier queued ahead of the copy.  DS4_HOST_COPY=0: the queue's path, for the A/B.\n"
+        "            const bool hc = ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&\n"
+        "                            ds4_port::cpu_side(it.src[0]) && ds4_port::cpu_side(it.src[2]);\n"
+        "            if (c.n_dma >= R) {\n"
+        "                if (hc) CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));\n"
+        "                else CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));\n"
+        "            }\n"
+        "            if (it.direct) {")
+    s = s.replace(anchor, note, 1)
+    # 3. the two row parts of the expert
+    old_loop = "            for (int p = 0; p < 2; ++p)\n"
+    if old_loop not in s:
+        return False
+    s = s.replace(old_loop,
+                  "            for (int p = 0; p < 2; ++p) {   // [port] a host-only copy runs on the CPU\n"
+                  "                if (hc) {\n"
+                  "                    std::memcpy(dst + lay.trellis[p], it.src[p], mx_read_len(l, p));\n"
+                  "                    continue;\n"
+                  "                }\n", 1)
+    old_rows = ("                CK(DPCT_CHECK_ERROR(c.cs->memcpy(\n"
+                "                    dst + lay.trellis[p], it.src[p], mx_read_len(l, p))));\n")
+    if old_rows not in s:
+        return False
+    s = s.replace(old_rows, old_rows + "            }\n", 1)
+    # 4. the down matrix: the pitched one (a tensor-parallel member), then the plain one
+    old_2d = ("                CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(\n"
+              "                    dst + lay.trellis[2], dh, it.src[2] + (size_t)it.mi * dh,\n"
+              "                    dr, dh, (size_t)g.dim, dpct::host_to_device, *(c.cs))));")
+    if old_2d not in s:
+        return False
+    s = s.replace(old_2d,
+                  "                if (hc) ds4_port::cpu_copy2d(dst + lay.trellis[2], dh, it.src[2] + (size_t) it.mi * dh,\n"
+                  "                                            dr, dh, (size_t) g.dim);\n"
+                  "                else " + old_2d.lstrip()[0:] + "", 1)
+    old_p2 = ("                CK(DPCT_CHECK_ERROR(c.cs->memcpy(\n"
+              "                    dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2))));")
+    if old_p2 not in s:
+        return False
+    s = s.replace(old_p2,
+                  "                if (hc) std::memcpy(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2));\n"
+                  "                else " + old_p2.lstrip(), 1)
+    p.write_text(s)
+    return True
+
+
 def main() -> int:
     print("1. ds4_launch.h          :", "written" if step_launch() else "already there")
     print("2. dpct/util.hpp         :", "patched" if step_dpct_util() else "already patched")
@@ -466,6 +562,7 @@ def main() -> int:
     print("10. the request publish  :", "fenced" if step_publish_fence() else "already fenced")
     print("11. host allocation free :", "fixed" if step_host_free() else "already fixed")
     print("12. the K-quant min term:", "fixed" if step_min_term() else "already fixed")
+    print("13. the flow's host-only copies:", "cpu" if step_flow_host_copy() else "already on the cpu")
     return 0
 
 

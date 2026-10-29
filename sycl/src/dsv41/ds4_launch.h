@@ -47,6 +47,34 @@ inline bool launch_skipped(const char *file, int line) {
     }
     return false;
 }
+// [port] A queued copy with neither end in device memory runs on the Arc's copy engine (engine_class=bcs). On this
+// driver that engine has hung on such copies: the kernel log shows "Engine reset: engine_class=bcs" and every later
+// transfer crawls (measured on the B70, 2026-10-29: two resets inside ten minutes, and the same 8K prompt then took
+// 300+ s where it takes 30).  Upstream hit it too and fixed it the same way (Niko1221/Strata#3248,
+// conversation_snapshot.cpp: "host-only copies run on the CPU").  DS4_HOST_COPY=0 keeps the queue's path for the A/B.
+inline bool host_copy_on() {
+    static const bool v = [] {
+        const char *e = std::getenv("DS4_HOST_COPY");
+        return e == nullptr || e[0] != '0';
+    }();
+    return v;
+}
+// USM host, USM shared and unknown (a pageable mmap: the model's files) are all read and written by the CPU.
+inline bool cpu_side(const void *p) {
+    const sycl::usm::alloc t = sycl::get_pointer_type(p, dpct::get_in_order_queue().get_context());
+    return t == sycl::usm::alloc::host || t == sycl::usm::alloc::shared || t == sycl::usm::alloc::unknown;
+}
+inline bool cpu_copy(void *dst, const void *src, size_t n) {
+    if (!host_copy_on() || !cpu_side(dst) || !cpu_side(src)) return false;
+    std::memcpy(dst, src, n);
+    return true;
+}
+// (dpct::async_dpct_memcpy's pitched form: h rows of w bytes)
+inline bool cpu_copy2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t w, size_t h) {
+    if (!host_copy_on() || !cpu_side(dst) || !cpu_side(src)) return false;
+    for (size_t i = 0; i < h; ++i) std::memcpy((char *) dst + i * dpitch, (const char *) src + i * spitch, w);
+    return true;
+}
 }  // namespace ds4_port
 
 template <class... KA, class... CA>

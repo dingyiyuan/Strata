@@ -4583,11 +4583,19 @@ struct Model::Impl {
                 return false;
             }
             const size_t r = c.n_dma % R;
-            if (c.n_dma >= R) CK(DPCT_CHECK_ERROR(
-                (c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
             const Layer& l = L[(size_t) it.il];
             uint8_t* dst = c.ring + r * c.ring_stride;
             const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;
+            // [port] a copy with neither end in device memory (staging buffers -> a USM-shared ring) runs on
+            // the Arc's copy engine, which hung on it and reset the card (ds4_launch.h carries the numbers).
+            // The CPU writes such a slot itself, so its last use has to be finished here rather than by a
+            // barrier queued ahead of the copy.  DS4_HOST_COPY=0: the queue's path, for the A/B.
+            const bool hc = ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&
+                            ds4_port::cpu_side(it.src[0]) && ds4_port::cpu_side(it.src[2]);
+            if (c.n_dma >= R) {
+                if (hc) CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
+                else CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
+            }
             if (it.direct) {   // (already in the slot)
                 /*
                 DPCT1024:327: The original code returned the error code that was
@@ -4600,7 +4608,11 @@ struct Model::Impl {
                 ++c.n_dma;
                 continue;
             }
-            for (int p = 0; p < 2; ++p)
+            for (int p = 0; p < 2; ++p) {   // [port] a host-only copy runs on the CPU
+                if (hc) {
+                    std::memcpy(dst + lay.trellis[p], it.src[p], mx_read_len(l, p));
+                    continue;
+                }
                 /*
                 DPCT1124:328: cudaMemcpyAsync is migrated to asynchronous memcpy
                 API. While the origin API might be synchronous, it depends on
@@ -4609,6 +4621,7 @@ struct Model::Impl {
                 */
                 CK(DPCT_CHECK_ERROR(c.cs->memcpy(
                     dst + lay.trellis[p], it.src[p], mx_read_len(l, p))));
+            }
             if (l.nm > 1) {   // (the down's part: in each of its rows the member's blocks)
                 const int t2 = gg::expert_type(l.lay, 2);
                 const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, g.ff / l.nm);
@@ -4619,7 +4632,9 @@ struct Model::Impl {
                 wait() on event return by memcpy API to ensure synchronization
                 behavior.
                 */
-                CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
+                if (hc) ds4_port::cpu_copy2d(dst + lay.trellis[2], dh, it.src[2] + (size_t) it.mi * dh,
+                                            dr, dh, (size_t) g.dim);
+                else CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
                     dst + lay.trellis[2], dh, it.src[2] + (size_t)it.mi * dh,
                     dr, dh, (size_t)g.dim, dpct::host_to_device, *(c.cs))));
             } else
@@ -4629,7 +4644,8 @@ struct Model::Impl {
                 the type of operand memory, so you may need to call wait() on
                 event return by memcpy API to ensure synchronization behavior.
                 */
-                CK(DPCT_CHECK_ERROR(c.cs->memcpy(
+                if (hc) std::memcpy(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2));
+                else CK(DPCT_CHECK_ERROR(c.cs->memcpy(
                     dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2))));
             /*
             DPCT1024:331: The original code returned the error code that was
