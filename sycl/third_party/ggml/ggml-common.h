@@ -180,28 +180,28 @@ typedef sycl::half2 ggml_half2;
 #endif // _MSC_VER
 
 #define QK1_0 128
-typedef struct dpct_type_176557 {
+typedef struct dpct_type_257005 {
     ggml_half d;           // delta
     uint8_t qs[QK1_0 / 8]; // bits / quants
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
 
 #define QK2_0 64
-typedef struct dpct_type_169569 {
+typedef struct dpct_type_153622 {
     ggml_half d;              // delta (scale)
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
 #define QK4_0 32
-typedef struct dpct_type_270674 {
+typedef struct dpct_type_173276 {
     ggml_half d;           // delta
     uint8_t qs[QK4_0 / 2]; // nibbles / quants
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
 
 #define QK4_1 32
-typedef struct dpct_type_161308 {
+typedef struct dpct_type_413442 {
     GGML_EXTENSION union {
         struct {
             ggml_half d; // delta
@@ -214,7 +214,7 @@ typedef struct dpct_type_161308 {
 static_assert(sizeof(block_q4_1) == 2 * sizeof(ggml_half) + QK4_1 / 2, "wrong q4_1 block size/padding");
 
 #define QK_MXFP4 32
-typedef struct dpct_type_632229 {
+typedef struct dpct_type_149604 {
     uint8_t e; // E8M0
     uint8_t qs[QK_MXFP4/2];
 } block_mxfp4;
@@ -222,14 +222,14 @@ static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 
 
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
-typedef struct dpct_type_129888 {
+typedef struct dpct_type_493466 {
     uint8_t d[QK_NVFP4/QK_NVFP4_SUB]; // UE4M3 scales (4 bytes, one per 16-element sub-block)
     uint8_t qs[QK_NVFP4/2];           // packed 4-bit E2M1 values (32 bytes)
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
 #define QK5_0 32
-typedef struct dpct_type_150588 {
+typedef struct dpct_type_125653 {
     ggml_half d;           // delta
     uint8_t qh[4];         // 5-th bit of quants
     uint8_t qs[QK5_0 / 2]; // nibbles / quants
@@ -237,7 +237,7 @@ typedef struct dpct_type_150588 {
 static_assert(sizeof(block_q5_0) == sizeof(ggml_half) + sizeof(uint32_t) + QK5_0 / 2, "wrong q5_0 block size/padding");
 
 #define QK5_1 32
-typedef struct dpct_type_101666 {
+typedef struct dpct_type_362670 {
     GGML_EXTENSION union {
         struct {
             ggml_half d; // delta
@@ -251,14 +251,14 @@ typedef struct dpct_type_101666 {
 static_assert(sizeof(block_q5_1) == 2 * sizeof(ggml_half) + sizeof(uint32_t) + QK5_1 / 2, "wrong q5_1 block size/padding");
 
 #define QK8_0 32
-typedef struct dpct_type_629246 {
+typedef struct dpct_type_230002 {
     ggml_half d;       // delta
     int8_t  qs[QK8_0]; // quants
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
 
 #define QK8_1 32
-typedef struct dpct_type_105592 {
+typedef struct dpct_type_305662 {
     GGML_EXTENSION union {
         struct {
             ggml_half d; // delta
@@ -275,7 +275,7 @@ static_assert(sizeof(block_q8_1) == 2*sizeof(ggml_half) + QK8_1, "wrong q8_1 blo
 //
 
 // 1.6875 bpw
-typedef struct dpct_type_176150 {
+typedef struct dpct_type_148321 {
     uint8_t qs[(QK_K - 4 * QK_K / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)
     uint8_t qh[QK_K/64]; // 4 elements per byte
     ggml_half d;
@@ -283,7 +283,7 @@ typedef struct dpct_type_176150 {
 static_assert(sizeof(block_tq1_0) == sizeof(ggml_half) + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5, "wrong tq1_0 block size/padding");
 
 // 2.0625 bpw
-typedef struct dpct_type_684670 {
+typedef struct dpct_type_113251 {
     uint8_t qs[QK_K/4]; // 2 bits per element
     ggml_half d;
 } block_tq2_0;
@@ -297,7 +297,7 @@ static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 
 // weight is represented as x = a * q + b
 // 16 blocks of 16 elements each
 // Effectively 2.625 bits per weight
-typedef struct dpct_type_101745 {
+typedef struct dpct_type_173158 {
     uint8_t scales[QK_K/16]; // scales and mins, quantized with 4 bits
     uint8_t qs[QK_K/4];      // quants
     GGML_EXTENSION union {
@@ -314,7 +314,7 @@ static_assert(sizeof(block_q2_K) == 2*sizeof(ggml_half) + QK_K/16 + QK_K/4, "wro
 // weight is represented as x = a * q
 // 16 blocks of 16 elements each
 // Effectively 3.4375 bits per weight
-typedef struct dpct_type_118557 {
+typedef struct dpct_type_146662 {
     uint8_t hmask[QK_K/8]; // quants - high bit
     uint8_t qs[QK_K/4];    // quants - low 2 bits
     uint8_t scales[12];    // scales, quantized with 6 bits
@@ -326,7 +326,7 @@ static_assert(sizeof(block_q3_K) == sizeof(ggml_half) + QK_K / 4 + QK_K / 8 + 12
 // 8 blocks of 32 elements each
 // weight is represented as x = a * q + b
 // Effectively 4.5 bits per weight
-typedef struct dpct_type_897602 {
+typedef struct dpct_type_833807 {
     GGML_EXTENSION union {
         struct {
             ggml_half d;    // super-block scale for quantized scales
@@ -343,7 +343,7 @@ static_assert(sizeof(block_q4_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2,
 // 8 blocks of 32 elements each
 // weight is represented as x = a * q + b
 // Effectively 5.5 bits per weight
-typedef struct dpct_type_156099 {
+typedef struct dpct_type_158330 {
     GGML_EXTENSION union {
         struct {
             ggml_half d;    // super-block scale for quantized scales
@@ -361,7 +361,7 @@ static_assert(sizeof(block_q5_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2 
 // weight is represented as x = a * q
 // 16 blocks of 16 elements each
 // Effectively 6.5625 bits per weight
-typedef struct dpct_type_161410 {
+typedef struct dpct_type_803260 {
     uint8_t ql[QK_K/2];      // quants, lower 4 bits
     uint8_t qh[QK_K/4];      // quants, upper 2 bits
     int8_t  scales[QK_K/16]; // scales, quantized with 8 bits
@@ -370,7 +370,7 @@ typedef struct dpct_type_161410 {
 static_assert(sizeof(block_q6_K) == sizeof(ggml_half) + QK_K / 16 + 3*QK_K/4, "wrong q6_K block size/padding");
 
 // This is only used for intermediate quantization and dot products
-typedef struct dpct_type_137016 {
+typedef struct dpct_type_415014 {
     float   d;              // delta
     int8_t  qs[QK_K];       // quants
     int16_t bsums[QK_K/16]; // sum of quants in groups of 16
@@ -380,14 +380,14 @@ static_assert(sizeof(block_q8_K) == sizeof(float) + QK_K + QK_K/16*sizeof(int16_
 // (Almost) "true" 2-bit quantization.
 // Due to the need to use blocks as per ggml design, it ends up using
 // 2.0625 bpw because of the 16-bit scale for each block of 256.
-typedef struct dpct_type_101609 {
+typedef struct dpct_type_731240 {
     ggml_half d;
     uint16_t qs[QK_K/8];
 } block_iq2_xxs;
 static_assert(sizeof(block_iq2_xxs) == sizeof(ggml_half) + QK_K/8*sizeof(uint16_t), "wrong iq2_xxs block size/padding");
 
 // 2.3125 bpw quants
-typedef struct dpct_type_549418 {
+typedef struct dpct_type_620151 {
     ggml_half d;
     uint16_t qs[QK_K/8];
     uint8_t  scales[QK_K/32];
@@ -395,7 +395,7 @@ typedef struct dpct_type_549418 {
 static_assert(sizeof(block_iq2_xs) == sizeof(ggml_half) + QK_K/8*sizeof(uint16_t) + QK_K/32, "wrong iq2_xs block size/padding");
 
 // 2.5625 bpw quants
-typedef struct dpct_type_129269 {
+typedef struct dpct_type_950290 {
     ggml_half d;
     uint8_t qs[QK_K/4];
     uint8_t qh[QK_K/32];
@@ -406,7 +406,7 @@ static_assert(sizeof(block_iq2_s) == sizeof(ggml_half) + QK_K/4 + QK_K/16, "wron
 // (Almost) "true" 3-bit quantization.
 // Due to the need to use blocks as per ggml design, it ends up using
 // 3.0625 bpw because of the 16-bit scale for each block of 256.
-typedef struct dpct_type_889699 {
+typedef struct dpct_type_156557 {
     ggml_half d;
     uint8_t qs[3*QK_K/8];
 } block_iq3_xxs;
@@ -414,7 +414,7 @@ static_assert(sizeof(block_iq3_xxs) == sizeof(ggml_half) + 3*(QK_K/8), "wrong iq
 
 // 3.4375 bpw
 #define IQ3S_N_SCALE QK_K/64
-typedef struct dpct_type_497741 {
+typedef struct dpct_type_410492 {
     ggml_half d;
     uint8_t qs[QK_K/4];
     uint8_t qh[QK_K/32];
@@ -424,7 +424,7 @@ typedef struct dpct_type_497741 {
 static_assert(sizeof(block_iq3_s) == sizeof(ggml_half) + 13*(QK_K/32) + IQ3S_N_SCALE, "wrong iq3_s block size/padding");
 
 // 1.5625 bpw
-typedef struct dpct_type_174130 {
+typedef struct dpct_type_723312 {
     ggml_half d;
     uint8_t  qs[QK_K/8];
     uint16_t qh[QK_K/32];
@@ -432,7 +432,7 @@ typedef struct dpct_type_174130 {
 static_assert(sizeof(block_iq1_s) == sizeof(ggml_half) + QK_K/8 + QK_K/16, "wrong iq1_s block size/padding");
 
 // 1.75 bpw
-typedef struct dpct_type_758813 {
+typedef struct dpct_type_162871 {
     uint8_t  qs[QK_K/8];      // grid index, low 8 bits
     uint8_t  qh[QK_K/16];     // grid index, high 3 bits + grid shift bit (for two groups of 8)
     uint8_t  scales[QK_K/32]; // 3-bit block scales (4-bit if QK_K == 64)
@@ -440,20 +440,20 @@ typedef struct dpct_type_758813 {
 static_assert(sizeof(block_iq1_m) == QK_K/8 + QK_K/16 + QK_K/32, "wrong iq1_m block size/padding");
 
 // Used by IQ1_M quants
-typedef union dpct_type_145009 {
+typedef union dpct_type_143889 {
     ggml_half f16;
     uint16_t  u16;
 } iq1m_scale_t;
 
 // Non-linear quants
 #define QK4_NL 32
-typedef struct dpct_type_105897 {
+typedef struct dpct_type_111301 {
     ggml_half d;
     uint8_t qs[QK4_NL/2];
 } block_iq4_nl;
 static_assert(sizeof(block_iq4_nl) == sizeof(ggml_half) + QK4_NL/2, "wrong iq4_nl block size/padding");
 
-typedef struct dpct_type_754545 {
+typedef struct dpct_type_252364 {
     ggml_half d;
     uint16_t scales_h;
     uint8_t  scales_l[QK_K/64];
@@ -1327,7 +1327,7 @@ static dpct::global_memory<const int8_t, 1>
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_METAL)   // (Strata: ds4_iq.metal's IQ1_M matvec and moe_mm.metal's tile read iq1s_grid)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

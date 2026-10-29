@@ -51,7 +51,10 @@ TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1
          19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56),
          # the trellis types (tools/trellis/tqenc.hpp; 145 / 146 are the agentionai fork's ggml ids, 224-227 Strata's own)
          145: ("TQK6", 128, 26), 146: ("TQK7", 128, 30), 224: ("TQK5X", 128, 22), 225: ("TQK4X", 128, 18),
-         226: ("TQK5T", 128, 22), 227: ("TQK4T", 128, 18)}
+         226: ("TQK5T", 128, 22), 227: ("TQK4T", 128, 18),
+         # [port] the FP8 checkpoint's Engram table (engram_from_safetensors.py): one byte a value and one byte a
+         # 32 values.  No ggml build has these ids; they only name the tensors in the pack.
+         32: ("F8_E4M3", 1, 1), 34: ("F8_E8M0", 1, 1)}
 # the Engram set a quant without the tables takes them from by default, beside it (or inside its folder): unsloth's
 # MXFP8 shard of them, where setups before v1.1.17 put it for Maya-S (--engram: any other)
 ENGRAM_SETS = ("Engram",)

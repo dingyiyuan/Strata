@@ -465,3 +465,65 @@ if(STRATA_SYCL_PARITY)
     target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
   endif()
 endif()
+
+# --- DeepSeek-V4.1-Flash (src/dsv41 -> strata-dsv41), the same recipe as the Qwen engine -------------------------------
+# The top-level build makes strata-dsv41 a CUDA/HIP executable; the Mac port adds Metal.  Here the same sources are the
+# dpct migration (sycl/src/dsv41/*.dp.cpp) plus the host files upstream ships as they are, and the one engine spelling of
+# a kernel launch (sycl/src/dsv41/ds4_launch.h) becomes a parallel_for.
+option(STRATA_SYCL_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41) for Intel GPUs" ON)
+if(STRATA_SYCL_DSV41)
+  strata_resolve(_ds4 src/dsv41/ds4_kernels.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_gguf.cu src/dsv41/ds4_tq.cu
+                      src/dsv41/ds4_vision.cu src/dsv41/ds4_model.cu
+                      src/dsv41/vendor/exl3.cu src/dsv41/vendor/exl3_legacy.cu src/dsv41/vendor/sampler.cu
+                      src/dsv41/vendor/moe_win.cu
+                      # host files (no CUDA in them): the pack report, the tokenizer/server entry, the CPU lanes
+                      src/dsv41/ds4_main.cpp src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq_cpu.cpp
+                      src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp src/dsv41/vendor/exl3_cpu.cpp)
+  add_executable(strata-dsv41 ${_ds4})
+  target_include_directories(strata-dsv41 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include        # the port's copies (strata/dsv41/exl3.hpp, moe_win.hpp: cudaStream_t -> queue)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41      # the migrated headers (ds4_*.dp.hpp) and ds4_launch.h
+    ${STRATA_ROOT}/src/dsv41                   # the host headers that were not migrated (ds4_model.hpp, ...)
+    ${STRATA_ROOT}/include ${STRATA_ROOT}/third_party/ggml ${STRATA_ROOT}/src/kernels/cpu)
+  target_link_libraries(strata-dsv41 PRIVATE strata_kernels_cpu Threads::Threads)
+  target_compile_options(strata-dsv41 PRIVATE -qmkl=sequential)
+  # line numbers for the engine's host driver: a stuck launch is diagnosed by attaching gdb to the queue wait
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/ds4_model.dp.cpp PROPERTIES COMPILE_OPTIONS "-g;-fno-omit-frame-pointer")
+  target_link_options(strata-dsv41 PRIVATE -qmkl=sequential)
+  # the tensor-core expert kernel (nvcuda::wmma -> dpct joint_matrix) is not written for this compiler yet: the plain
+  # F32 kernel serves the prompt (same results, slower prompt).  See sycl/tools/port_dsv41_fixes.py.
+  target_compile_definitions(strata-dsv41 PRIVATE STRATA_DSV41_TQ_CPU=1 STRATA_DSV41_NO_TC=1 DS4_BUILD_ID="sycl-port")
+  message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
+
+  # upstream's i-quant expert gate (tests/dsv41/iq_expert_test.cpp): the card's kernels against ggml's decode of the same
+  # bytes and a double reference, on random legal blocks.  The port runs it against the migrated kernels through the SYCL
+  # branch of include/strata/dsv41/hip_or_cuda.h - a few MB of USM, no model, no pack.
+  strata_resolve(_ds4_test src/dsv41/ds4_iq.cu src/dsv41/ds4_tq.cu
+                           src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp
+                           tools/trellis/tqenc.cpp)
+  add_executable(ds4_iq_test ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/iq_expert_test.cpp ${_ds4_test})
+  target_include_directories(ds4_iq_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
+    ${STRATA_ROOT}/src/dsv41 ${STRATA_ROOT}/include ${STRATA_ROOT}/third_party/ggml ${STRATA_ROOT}/src/kernels/cpu)
+  target_link_libraries(ds4_iq_test PRIVATE strata_kernels_cpu)
+  target_compile_definitions(ds4_iq_test PRIVATE STRATA_DSV41_TQ_CPU=1 STRATA_DSV41_NO_TC=1)
+  message(STATUS "Strata SYCL: ds4_iq_test (the DeepSeek-V4.1 i-quant kernels on the card)")
+  # the DENSE matvec (iq::mv): the shared expert, the head, the hc projections.  iq_expert_test cannot reach the K-quants
+  # ("gate_up refused"), and layer 27's Q5_K shared expert is where the port's first light lost its numbers.
+  strata_resolve(_ds4_mv src/dsv41/ds4_iq.cu src/dsv41/ds4_tq.cu)
+  add_executable(ds4_dense_mv_test ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/dense_mv_test.cpp ${_ds4_mv})
+  target_include_directories(ds4_dense_mv_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
+    ${STRATA_ROOT}/src/dsv41 ${STRATA_ROOT}/third_party/ggml)
+  target_link_libraries(ds4_dense_mv_test PRIVATE strata_kernels_cpu)
+  target_compile_definitions(ds4_dense_mv_test PRIVATE STRATA_DSV41_TQ_CPU=1 STRATA_DSV41_NO_TC=1)
+  message(STATUS "Strata SYCL: ds4_dense_mv_test (the DeepSeek-V4.1 dense matvec on the card)")
+  # the engine's host-side logic, no device and no model: a slot's .meta file, the experts-per-word rule, the flow's pick
+  # rule.  They are plain .cpp in upstream's tree; the port builds and runs them here so the port keeps a passing set.
+  foreach(_t slot experts_rule pick_rule)
+    add_executable(ds4_${_t}_test ${STRATA_ROOT}/tests/dsv41/${_t}_test.cpp)
+    target_include_directories(ds4_${_t}_test PRIVATE ${STRATA_ROOT}/src/dsv41)
+    target_compile_features(ds4_${_t}_test PRIVATE cxx_std_17)
+    add_test(NAME ds4_${_t}_test COMMAND ds4_${_t}_test)
+  endforeach()
+endif()

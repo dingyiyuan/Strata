@@ -601,13 +601,9 @@ T shift_sub_group_left(sycl::sub_group sg, T input, int delta, int last_item,
   SHFL_SYNC(result, member_mask, input, delta, cVal | last_item, down_i32)
   return result;
 #else
-  if ((1U << sg.get_local_linear_id()) & member_mask) {
-    auto inner = sycl::ext::oneapi::experimental::entangle(sg);
-    sycl::group_barrier(inner);
-  }
-  auto partition =
-      sycl::ext::oneapi::experimental::chunked_partition<LogicSubGroupSize>(
-          sg);
+  // [port] every kernel is built with a sub-group of 32 (-fsycl-default-sub-group-size=32), so the logical sub-group
+  // IS the sub_group: this compiler has no get_tangle_group / get_fixed_size_group.
+  auto partition = sg;
   int id = partition.get_local_linear_id();
   T result = sycl::shift_group_left(partition, input, delta);
   if ((id + delta) > last_item)
@@ -639,13 +635,9 @@ T shift_sub_group_right(sycl::sub_group sg, T input, int delta, int first_item,
   SHFL_SYNC(result, member_mask, input, delta, cVal | first_item, up_i32)
   return result;
 #else
-  if ((1U << sg.get_local_linear_id()) & member_mask) {
-    auto inner = sycl::ext::oneapi::experimental::entangle(sg);
-    sycl::group_barrier(inner);
-  }
-  auto partition =
-      sycl::ext::oneapi::experimental::chunked_partition<LogicSubGroupSize>(
-          sg);
+  // [port] every kernel is built with a sub-group of 32 (-fsycl-default-sub-group-size=32), so the logical sub-group
+  // IS the sub_group: this compiler has no get_tangle_group / get_fixed_size_group.
+  auto partition = sg;
   int id = sg.get_local_linear_id();
   T result = sycl::shift_group_right(partition, input, delta);
   if ((id - first_item) < delta)

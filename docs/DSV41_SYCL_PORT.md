@@ -1,0 +1,285 @@
+# DeepSeek-V4.1 on an Intel Arc: the `strata-dsv41` SYCL port (work log)
+
+State: **the engine builds and its i-quant expert kernels are numerically exact on an Intel GPU; the card we target
+(Arc Pro B70) is wedged and needs a reboot before the next run.** Nothing here is upstreamed yet.
+
+Branch/tree: `/data/strata-new`, `origin/main` @ `46c152a1` (Strata 0.1.53), working tree dirty (the port).
+Toolchain: oneAPI 2026.2 (`icpx`), dpct (SYCLomatic) 2025.3, CUDA 12.8 headers from the pip wheels.
+
+---
+
+## 1. What is done
+
+| step | result |
+| --- | --- |
+| Upstream tree | `/data/strata-new` was a sparse checkout of `4b9e05a`; expanded to `46c152a1` with `docs src sycl include third_party tools tests bench cmake packaging data metal` |
+| dpct | `intel-oneapi-dpcpp-ct-2025.3` from Intel's apt pool, `dpkg-deb -x` into `~/deepseek-work/dpct` (no root); CUDA headers from `sycl/tools/get-cuda-headers.sh` |
+| CUDA -> SYCL migration | all 10 dsv41 translation units: `ds4_{kernels,iq,gguf,model,tq,vision}.cu` + `vendor/{exl3,exl3_legacy,sampler,moe_win}.cu` -> `sycl/src/dsv41/*.dp.cpp` (115 kernels) |
+| The Qwen engine (baseline) | builds and runs: `build-sycl/strata` -> `strata 0.1.53` (AOT `bmg-g31`) |
+| The DeepSeek engine | builds: `build-sycl/strata-dsv41` -> `strata-dsv41 0.1.53 build sycl-port` |
+| its kernel gate | `build-sycl/ds4_iq_test` (upstream's `tests/dsv41/iq_expert_test.cpp`, ported through a SYCL branch of `include/strata/dsv41/hip_or_cuda.h`) |
+
+Build (either engine; `STRATA_SYCL_AOT=bmg-g31` for the card, empty for SPIR-V/JIT):
+
+```sh
+source /opt/intel/oneapi/setvars.sh --force
+cmake -S sycl -B build-sycl -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
+      -DSTRATA_SYCL_AOT=bmg-g31 -DSTRATA_SYCL_PARITY=OFF \
+      -DSTRATA_GGML_DIR=<a llama.cpp checkout>
+cmake --build build-sycl -j 12 --target strata-dsv41 ds4_iq_test
+```
+
+## 2. The migration recipe (reproducible)
+
+```sh
+# once per upstream update, with dpct on PATH and CUDA_HEADERS=<headers>/include
+MIGRATE_ONLY="src/dsv41/ds4_gguf.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_kernels.cu src/dsv41/ds4_model.cu \
+              src/dsv41/ds4_tq.cu src/dsv41/ds4_vision.cu src/dsv41/vendor/exl3.cu src/dsv41/vendor/exl3_legacy.cu \
+              src/dsv41/vendor/sampler.cu src/dsv41/vendor/moe_win.cu" \
+  bash sycl/tools/migrate.sh <repo> <repo>/sycl
+python3 sycl/tools/port_dsv41_fixes.py            # every hand edit the port needs, idempotent
+```
+
+`port_dsv41_fixes.py` re-applies the port on top of a fresh dpct run (dpct rewrites the headers it walks, so this must
+follow every migration). What it does, and why:
+
+1. **`ds4_launch.h`** - the engine's one launch spelling. dpct turns `<<<grid, block, shared, stream>>>` inside this
+   header into a broken `kernel_launcher::launch` call with 15 copies of one argument; the port writes a SYCL branch that
+   launches through `dpct::kernel_launcher` (which is what the generated wrappers expect: they read its thread_local
+   queue and nd_range and submit their own `parallel_for`).
+2. **`dpct/util.hpp`** - `get_tangle_group` / `get_fixed_size_group` are not in this compiler; the masked sub-group
+   shifts use the sub_group itself (every kernel is built with `-fsycl-default-sub-group-size=32`).
+3. **`ds4_numerics.dp.hpp`** - BF16/E4M3 in plain arithmetic (the source's HIP spelling, same bits), no `cuda_bf16.h`.
+4. **`sycl/include/strata/dsv41/{exl3,moe_win}.hpp`** - `cudaStream_t` -> `dpct::queue_ptr`.
+5. **`sycl/src/dsv41/vendor/exl3_cpu.cpp`** - `__builtin_cpu_init()` only in the host pass of a `-fsycl` TU.
+6. **`sycl/src/dsv41/ds4_packinfo.cpp`** - the migrated header instead of the one that includes `cuda_runtime.h`.
+7. **ggml's codebooks** (`iq2xxs_grid`, `iq3s_grid`, `kvalues_iq4nl`, `tq_lut_f16`, ...) are `static const` HOST arrays.
+   `ds4_launch.h`'s `ds4_dev_table()` makes one device copy of each and hands the kernel that pointer. **This was the bug
+   that made every sum wrong** (and hung the card): passing `&array[0]` gave the kernel a host address.
+8. **hoisting** - the generated wrappers fetch those pointers inside their command group; a queue operation there is
+   `sycl::queue::submit cannot be nested`, so they are hoisted above `queue.submit(...)`.
+9. `__nanosleep` -> `ds4_nanosleep` (a relaxed device fence), dpct's `dpct_placeholder` -> 0, no kernel names (a templated
+   wrapper's lambda is already its own type; dpct reuses one name and the device stub collides),
+   `cudaHostRegister*` -> 0 with the zero-copy store off (`DS4_STORE_ZC`), the vision teardown's queue cast.
+10. **the expert ring is USM shared** - the CPU lane's `IoQueue` reads expert rows straight into the ring (the "direct"
+    flow, on by default) and the kernels then read it; a SYCL *device* allocation is not host-writable, so that one buffer
+    is allocated with `sycl::malloc_shared` (`dalloc_shared`).  Unverified on the card yet - the first load will say.
+11. **`STRATA_DSV41_NO_TC=1`** - the tensor-core expert kernels (`nvcuda::wmma` -> dpct joint_matrix) compile to
+    `__builtin_spriv_OpJointMatrixLoadINTEL_...` builtins this compiler does not define. They are compiled out and the
+    plain F32 kernels serve the prompt (same results, slower prompt). Writing them against
+    `sycl::ext::oneapi::experimental::matrix` is the next piece of work.
+
+## 3. Evidence: the expert kernels are exact
+
+`build-sycl/ds4_iq_test --type 16` (IQ2_XXS, the type our model's experts are), on the **UHD 770**:
+
+```
+IQ2_XXS token gate_up          worst 5.21e-08 (tol 1e-05) ok
+IQ2_XXS token down             worst 3.59e-08 (tol 1e-06) ok
+IQ2_XXS set gate_up (f16)      worst 7.02e-03 (tol 1e-02) ok
+IQ2_XXS set down               worst 4.19e-04 (tol 3e-03) ok
+IQ2_XXS cpu gate_up vs ref     worst 5.59e-08 (tol 1e-05) ok
+IQ2_XXS cpu down vs ref        worst 3.35e-08 (tol 1e-05) ok
+ALL OK
+```
+
+That is upstream's own gate: the card's i-quant decode + dp4a sums against ggml's decode of the same bytes plus a double
+reference. Before fix 7 the same run was `3.56e-02 / 4.41e-01` - i.e. wrong - and on the B70 it hung the card.
+
+## 4. The B70 incident (2026-10-28 23:58) - read this before the next run
+
+* Three kernel runs were made on the B70. The first two (before fix 7) hung a kernel; the driver reset the engine,
+  and after the third reset it logged
+  `CRITICAL: Xe has declared device 0000:03:00.0 as wedged. device wedged, needs recovery`.
+* `sycl-ls` then shows only the UHD 770; `/dev/dri` is intact; **no process holds the render nodes**; no sudo here, so
+  the PCI remove/rescan recovery cannot be run by the agent.
+* **Recovery: reboot.** After the reboot `sycl-ls` should list `level_zero:0 ... Arc(TM) Pro B70` again.
+* The two hang incidents each produced ~150 `guc_exec_queue_timedout` lines and recovered on their own; the third did
+  not. A hung kernel cannot be cancelled: `timeout(1)` cannot kill a process blocked in the driver (it ends as a
+  zombie and the device stays wedged), so **do not start a B70 kernel run you cannot afford to lose**.
+
+### Why the B70 and not the iGPU
+
+The binary is AOT-compiled for `bmg-g31` *and* carries SPIR-V. The iGPU run almost certainly took the SPIR-V path, the
+B70 run the AOT image, so the suspicion is on the AOT codegen for these kernels (the `group_local_memory_for_overwrite`
++ `use_root_sync` pattern dpct produces) rather than on the kernels themselves. **Next run: the JIT build** (below).
+
+## 6. The model pack (done, host-side, no GPU)
+
+`--pack-info` reads a pack's whole description without touching a device, so the pack can be validated before any run.
+
+* **Engram stub**: the engine refuses a pack whose Engram layer has no `engram.embed.weight`, and only reads that table as
+  MXFP8 / Q6_K / IQ4_NL. Our IQ2_XXS set carries the hash metadata and the small per-layer `engram_{k,q,wkv}` but not the
+  rows; the Q4_K_M set's rows are Q4_K, which the reader does not take. `tools/dsv41/make_engram_stub.py` writes a
+  **sparse** GGUF with the true shape and Q6_K rows of zeros (150.2 GiB apparent, **8 KiB on disk**): every row reads as
+  zeros, so the Engram adds nothing (degraded answers, the whole engine path otherwise real). Swap in the official
+  `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (111 GB) when quality matters.
+* **Pack**: `pack_gguf.py --model /data/models/dsv41-uncensored-iq2xxs --engram <stub> --out /data/models/dsv41-iq2xxs-pack`
+  -> 47,246 tensors in 5 files. `strata-dsv41 --pack-info` then reports:
+
+```
+40 layers x 384 experts, 6 used; dim 5120, ff 2304, vocab 129280
+expert tensors by type: IQ1_M 60 IQ2_XS 18 IQ2_XXS 42
+an expert 8.60 MB, 6 picks a token: 2.064 GB a token
+all experts 132.1 GB at 1.94 bpw (544 G parameters)
+dense types: BF16 F32 Q5_K Q6_K Q8_0
+engram layers: 1,14
+no GPU kernel: none (every tensor is a device type)
+files: 5, all present and long enough
+```
+
+So: **every expert type this model uses has a device kernel in the port**, and a token touches 2.064 GB of experts. That
+last number is the speed budget: on a 32 GB card ~13 GB of experts stay in VRAM, so ~1.8 GB a token comes from RAM
+(measured DDR5 bandwidth here ~30-40 GB/s) -> a ceiling around 15-20 tok/s before compute, which is the 10+ the goal asks
+for. The pack plus `/data/models/dsv41-iq2xxs-pack/launch-ds41.sh` (`start|bench|status|logs|stop`) are ready.
+
+## 5. Next steps, in order
+
+1. After the reboot: `build-sycl-jit/ds4_iq_test --type 16` on the B70 (`-DSTRATA_SYCL_AOT=""`). If it passes, the AOT
+   image is the fault: compare the two, and keep JIT as the default until the AOT issue is isolated.
+2. Then the model, which is packed and validated already (section 6): `launch-ds41.sh bench` for the 16-token smoke, then
+   `start`. Expect the first token to take minutes (the CPU lane fills its RAM store); watch `run.log` and, above all,
+   the kernel log for a reset.
+3. The tensor-core expert kernels (`set_tc_kernel`, `mx_set_tc_kernel`) against
+   `sycl::ext::oneapi::experimental::matrix`, then `STRATA_DSV41_NO_TC` off (prompt speed).
+4. Upstream: the port is `sycl/` + `sycl/tools/port_dsv41_fixes.py`; `docs/INTEL.md` still says "DeepSeek V4.1-Flash
+   does not run on Intel", which is what this work changes.
+
+### If a kernel hangs: two switches, no extra reboot per guess
+
+A hung kernel cannot be cancelled, so the ONLY cheap way to find it is before it hangs:
+
+```sh
+DS4_LAUNCH_LOG=1 <engine or test>      # prints "ds4 launch <file>:<line> grid=... block=..." and flushes, every launch
+                                       # after a reset, the last line in the log is the kernel that hung
+DS4_SKIP_LAUNCH="ds4_iq.dp.cpp:1985"   # a comma list of file:line substrings: those launches become no-ops, so a
+                                       # bisect can continue in the SAME process (the output is then wrong on purpose)
+DS4_SYNC_LAUNCH=1                      # wait after every launch and name the first one that raises
+```
+
+For a cheap first light of the model (less RAM to fill, fewer expert reads a token):
+
+```sh
+bash /data/models/dsv41-iq2xxs-pack/launch-ds41.sh bench --experts 2 --max-context 2048
+```
+(`--experts N` clamps the experts used per word; the pack's full setting is 6.  It is a smoke test, not an answer.)
+
+## 9. The speed budget, measured (no GPU needed)
+
+`tools/membw.c` (20 threads, 6 GiB, 64-byte stride) reads this machine's RAM at **40.6 GB/s**.  The pack says a token
+touches **2.064 GB** of experts; a 32 GB card keeps the dense weights (~17 GB) and ~13 GB of experts, so ~1.8 GB of the
+2.064 comes from RAM: **1.8 / 40.6 = 44 ms -> a ~22 tok/s bandwidth ceiling** before compute, attention and the Engram
+rows.  Half of that after the CPU lane's dp4a work is the realistic expectation, i.e. **10-15 tok/s** - the same class as
+Strata's own report of 8-10 tok/s on an RTX 3060 (12 GB) with 46 GB of RAM, and the 10+ the goal asks for.
+
+Passing tests in the port today (no device): `ds4_slot_test` "all passed", `ds4_experts_rule_test` "all checks passed",
+`ds4_pick_rule_test` "prompt path rule: ok"; `ds4_iq_test` (the device gate) passes on the UHD 770 and is unverified on
+the B70 until the reboot.
+
+## 10. First light (2026-10-29): the engine answers, correctly, on the Arc Pro B70
+
+```
+$ strata-dsv41 --pack /data/models/dsv41-iq2xxs-pack-real --gpus 0 --ids @ids.txt --n 16 \
+               --window 16 --experts 2 --mmap-experts on --ssd-cache 0 --dspark off --vision off
+prompt: 7 tokens  ·  decode: 16 tokens in 4022 ms (3.73 tok/s)
+ids: 3011,14,396,734,554,1748,16,455,6102,294,8760,344,11111,16,455,6102
+text: " No, that's not right. The capital of France is Paris. The capital"
+```
+
+The question was "What is the capital of France?" and the answer names **Paris** - upstream's own smoke criterion
+(`tools/dsv41/smoke.py`) is met by reading the text, not by the exit code.
+
+### The bug that had it talking nonsense: a pair of parentheses
+
+`ds4_iq.cu` computes a K-quant sub-block's dot as `v - (m0*sl + m1*sh)`; dpct wrote **`v - m0*sl + m1*sh`**, so the high
+half's min term was ADDED instead of subtracted. Q4_K and Q5_K were therefore wrong (Q6_K has no min term, which is why it
+was the only K-quant that looked right); with `dmin = 0` the error vanished, which is how it was found.
+
+What it cost in the model: layer 27 is the first layer whose shared expert's **down** matrix is Q5_K (25/26 use Q8_0), and
+its output jumped to rms 336 (2.6 a layer before); the residual stream then doubled a layer to rms 118k by layer 39, and
+because `head.weight` is Q5_K too, every token came out as the same special id with logits in the 74..986 range.
+
+`ds4_dense_mv_test` (new, port-owned) pins it: a random legal matrix and the model's own blocks, the device's `iq::mv`
+against ggml's decode plus a double reference - `Q6_K 1.6e-8 ok`, `Q4_K 6.6e-9 ok`, `Q5_K 5.5e-9 ok` after the fix (Q4_K
+and Q5_K were 7.5e-3 and 6.1e-3 before, and 12-40 % on the model's real blocks).
+
+### Still open from that run
+
+* `--experts 2` answers correctly; `--experts 3/4/5/6` emit a single special token (the router/MoE sum path at more than
+  two picks is the next bug - the expert count changes `ne`, and the engine's `gu_ne`/`dn_ne` NE ladder is not the
+  discriminator, since 2..4 all take NE = 4).
+* The easy decode rate in that configuration is 3.73 tok/s (experts read from NVMe). The RAM-store configuration
+  (`--ssd-cache 100`, 75.6 GB read in 23.9 s) reported `0.0% of the CPU lane's experts in RAM`, so the store and
+  `--mmap-experts on` do not combine: `--mmap-experts auto` is the one to measure with.
+* Every run since the reboot: **0 engine resets, 0 wedges**.
+
+## 11. The goal, measured (2026-10-29, after the min-term fix)
+
+A **chat-template** prompt (`jinja2` renders the pack's `chat_template.jinja`, then the pack's own tokenizer):
+`<｜User｜>What is the capital of France?</think>`, 6 experts a word (the pack's full setting):
+
+```
+$ strata-dsv41 --pack /data/models/dsv41-iq2xxs-pack-real --gpus 0 --ids @chat_ids.txt --n 32 \
+               --window 16 --experts 6 --threads off --prefill-chunk 0 \
+               --mmap-experts auto --ssd-cache 100 --dspark off --vision off
+RAM store: 9734 of the profile's hottest experts read in (75.6 GB) in 24.9 s
+loaded in 34.5 s
+prompt: 10 tokens in 218 ms (45.78 tok/s)
+decode: 9 tokens in 372 ms (21.49 tok/s)      ->  "The capital of France is **Paris**."
+```
+
+* **21.5 tok/s decode, 45.8 tok/s prompt, 6 experts (full quality), correct answer.**
+* A 64-token request answered and stopped at the end token: `9 tokens in 312 ms (25.63 tok/s)`, prompt 43.79 tok/s,
+  same answer.  Three independent runs: **21.49 / 20.17 / 25.63 tok/s**, every one of them 6 experts and correct text.
+* Consecutive identical runs without the store (`--mmap-experts on --ssd-cache 0`, the head served from the page
+  cache): 12.48 then **20.17 tok/s** - the first run pays the head's 455 MB read (213 ms a token), the second does not.
+  So the head GEMV is I/O bound on the model file, not compute bound: with the store warm it is not the bottleneck.
+* The earlier "--experts 3/4/5/6 only emit one special token" was **not a bug**: without a chat template the prompt is
+  plain text, the model just continues it and can end the sequence (token 1) at once. With the template, 2 and 6 experts
+  both answer "Paris".
+
+## 7. Runbook for the first run after the reboot
+
+```sh
+source /opt/intel/oneapi/setvars.sh --force
+
+# 0. is the card back?
+sycl-ls | grep level_zero                    # expect level_zero:0 ... Arc(TM) Pro B70, level_zero:1 UHD 770
+journalctl -k --since "1 hour ago" | grep -cE 'declared device|guc_exec_queue_timedout'   # expect 0
+
+# 1..5 in one go, gated on the kernel log after every step (stops at the first reset):
+bash /home/dyy/deepseek-work/llm-for-glm-flash/verify-ds41.sh            # probe, iGPU kernels, B70 kernels, pack
+bash /home/dyy/deepseek-work/llm-for-glm-flash/verify-ds41.sh --model    # ... and the first model load (16 tokens)
+
+# 2. OUR kernels, JIT build (the AOT image is the suspect): ONE run, watch it
+cd /data/strata-new
+ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build-sycl-jit/ds4_iq_test --type 16
+#    expect the six lines of section 3, "ALL OK"
+#    if it hangs: the driver resets, the process turns into a zombie and the card wedges -> reboot, then look at the
+#    AOT/JIT difference (start with STRATA_SYCL_SPIN_MAX and STRATA_SYCL_I8_ESIMD=OFF, and compare the two images)
+
+# 3. the pack is already validated host-side; this is the first model load
+bash /data/models/dsv41-iq2xxs-pack/launch-ds41.sh bench     # 16 tokens, --verbose, log to run.log
+bash /data/models/dsv41-iq2xxs-pack/launch-ds41.sh status    # after: GPU + timeout census
+```
+
+What to watch in `run.log`: `Engram layer 1/14: ... rows on NVMe`, then the per-layer `experts ... on the CPU engine`, then
+`Load weight end` and the decode rate. The first token is slow (the CPU lane fills its RAM store); `--ssd-cache 100` is in
+the launcher, raise it to 115 once a run has shown how much RSS is left.
+
+## 8. Files the port touches
+
+```
+sycl/CMakeLists.txt                       + strata-dsv41 and ds4_iq_test (option STRATA_SYCL_DSV41)
+sycl/src/dsv41/*.dp.cpp, *.dp.hpp         dpct output (regenerated by migrate.sh)
+sycl/src/dsv41/ds4_launch.h               the SYCL launch spelling + ds4_dev_table + ds4_nanosleep
+sycl/src/dsv41/iq_expert_test.cpp         upstream's gate, on the migrated headers
+sycl/src/dsv41/ds4_packinfo.cpp           host copy (the migrated ds4_iq header)
+sycl/src/dsv41/vendor/exl3_cpu.cpp        host copy (__builtin_cpu_init)
+sycl/include/strata/dsv41/{exl3,moe_win}.hpp   cudaStream_t -> dpct::queue_ptr
+sycl/include/strata/dsv41/hip_or_cuda.h   HIP's names on the SYCL runtime (the tests)
+sycl/tools/port_dsv41_fixes.py            every hand edit, idempotent, re-run after each migrate.sh
+tools/dsv41/make_engram_stub.py           the sparse all-zero Engram table
+/data/models/dsv41-iq2xxs-pack/           the pack + launch-ds41.sh
+docs/DSV41_SYCL_PORT.md                   this file
+```
