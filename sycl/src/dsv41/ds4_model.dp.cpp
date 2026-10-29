@@ -152,6 +152,18 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
 // those from part rot on, cyclically - so a group's layers, each its own rot, even out what each member holds):
 // tensor parallel's columns of an FFN or of the head - an even split is what whole / np gave before
+// [port] DS4_RING_DEVICE=1: the expert ring lives in VRAM and the CPU's reads go through the staging buffers and
+// an async memcpy, the way the CUDA engine does it.  dpct's migration let the ring be USM shared (the CPU preads the
+// weights straight into it): correct, but then the GPU reads every expert over PCIe (8K prompts measured a ~7 GB/s
+// effective weight rate against a 37.8 GB/s link).
+inline bool ds4_ring_device() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_RING_DEVICE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 void split128(int whole, int np, int p, int& off, int& n, int rot = 0) {
     const int b = whole / 128, q = b / np, r = b % np;
     auto blocks = [&](int i) { return q + (((i - rot) % np + np) % np < r ? 1 : 0); };
@@ -3399,7 +3411,8 @@ struct Model::Impl {
                     dpct::select_device(devs[di].id);
                     cp->flow = true;
 #if defined(STRATA_METAL)
-                    cp->direct = std::getenv("DS4_FLOW_DIRECT") == nullptr || std::atoi(std::getenv("DS4_FLOW_DIRECT")) != 0;
+                    cp->direct = (std::getenv("DS4_FLOW_DIRECT") == nullptr || std::atoi(std::getenv("DS4_FLOW_DIRECT")) != 0) &&
+                                 !ds4_ring_device();   // [port] a VRAM ring is filled by the DMA, not by the CPU
 #endif
                     cp->dev = (int) di;
                     cp->io = std::make_unique<IoQueue>(n_readers);
@@ -3776,7 +3789,9 @@ struct Model::Impl {
                 const size_t mb = std::getenv("DS4_RING_MB") ? (size_t) std::atoi(std::getenv("DS4_RING_MB")) : ring_mb_auto();
                 c.ring_stride = stride;
                 c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
-                if (!dalloc_shared(d, c.ring, (size_t) c.ring_n * stride, err)) return false;   // [port] the CPU writes it
+                if (ds4_ring_device()) {   // [port] VRAM: the flow copies through staging (async memcpy)
+                    if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
+                } else if (!dalloc_shared(d, c.ring, (size_t) c.ring_n * stride, err)) return false;   // [port] the CPU writes it
             }
             /*
             DPCT1025:317: The SYCL queue is created ignoring the flag and
