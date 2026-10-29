@@ -4370,8 +4370,15 @@ struct Model::Impl {
     bool flow_pump(Chunk &c, std::string &err) try {
         const size_t end = c.base + c.items.size();
         IoQueue::Job jobs[6];
+        // [port] DS4_FLOW_TRACE=1: which expert slot the flow is on, and a note when a slot's last use has not
+        // finished after 20 s - the shape of the stall the 4K prompt hits (a hung kernel, no output otherwise)
+        const bool flow_trace = std::getenv("DS4_FLOW_TRACE") != nullptr;
+        int trace_wait_s = 0;
         while (c.n_read < end) {
             Chunk::Item& it = fit(c, c.n_read);
+            if (flow_trace)
+                std::fprintf(stderr, "ds4 flow: item %zu/%zu layer %d expert %d chunk %d ring %zu\n", c.n_read, end,
+                             it.il, it.e, it.k, (size_t) c.ring_n), std::fflush(stderr);
             if (it.after >= 0) {   // layer-major: a slot's expert copied out of it once its reader is done; a slot
                 // written again once the layer before's items are all read (none still copies out of it)
                 bool wait = false;
@@ -4389,6 +4396,9 @@ struct Model::Impl {
                 const size_t R = (size_t) c.ring_n, r = c.n_read % R;
                 if (c.n_read >= R) {   // the slot's last use has to be computed - and finished: the CPU writes it
                     if (c.n_comp <= c.n_read - R) break;
+                    if (flow_trace)
+                        std::fprintf(stderr, "ds4 flow: waiting on ring slot %zu (item %zu, %ds)\n", r, c.n_read,
+                                     ++trace_wait_s), std::fflush(stderr);
                     CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
                 }
                 const Layer& l = L[(size_t) it.il];
