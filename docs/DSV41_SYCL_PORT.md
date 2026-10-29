@@ -238,6 +238,31 @@ decode: 9 tokens in 372 ms (21.49 tok/s)      ->  "The capital of France is **Pa
   plain text, the model just continues it and can end the sequence (token 1) at once. With the template, 2 and 6 experts
   both answer "Paris".
 
+## 12. The big chunk works, and 8K prompts run at 268 tok/s (2026-10-29, after the bounded ring wait)
+
+The 4K-and-up prompt used to stall for good: `flow_pump` waited on an expert ring slot with
+`event::wait_and_throw()`, which on this driver never returned (GPU pinned at 2800 MHz, host idle, no
+kernel-log message, SIGTERM ignored by the engine, so only a reboot freed the card).  Replacing that
+wait with a status poll plus a bound (`DS4_RING_WAIT_MS`, 180 s default) both fixed the stall and
+turned any future one into a clean error naming the slot.
+
+| prompt | chunk | time | rate |
+|---|---:|---:|---:|
+| 3,991 tokens | 8192 | 19.83 s | **201.30 tok/s** |
+| 7,981 tokens | 8192 | 29.76 s | **268.15 tok/s** |
+
+Where the 8K prompt's 29.8 s goes (measured by ablation, `--experts 1` vs `6`, both at chunk 8192):
+the dense half is ~25.5 s (3.19 ms a token, the same per-token cost the xolotl-sycl port measured for
+its dense half: 26.4 s at 8192), the six routed experts ~4.3 s - the chunk amortises the 132 GB expert
+read over all its rows, which is the effect that makes a big chunk worth it.
+
+`--prefill-chunk 16384` does NOT work: it stalls in a wait this change does not cover (the same
+signature as the old ring stall, from a different call site).  8192 is the largest chunk measured to
+finish.
+
+Diagnostics added for this: `DS4_FLOW_TRACE=1` (each item the flow takes, the layer, the expert, the
+ring slot) and `DS4_RING_WAIT_MS`.  Both are opt-in and cost nothing when unset.
+
 ## 7. Runbook for the first run after the reboot
 
 ```sh
