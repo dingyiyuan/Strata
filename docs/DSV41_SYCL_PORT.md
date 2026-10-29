@@ -263,6 +263,36 @@ finish.
 Diagnostics added for this: `DS4_FLOW_TRACE=1` (each item the flow takes, the layer, the expert, the
 ring slot) and `DS4_RING_WAIT_MS`.  Both are opt-in and cost nothing when unset.
 
+## 13. Where the 8K prompt's 30 s actually goes (2026-10-29, measured by ablation)
+
+| 8K prompt, chunk 8192, 6 experts | time | note |
+|---|---:|---|
+| baseline | 29.76 s (268.15 tok/s) | |
+| `--vram-experts 1.0` | 29.51 s (270.44) | the planner still leaves 12,850 experts on the CPU lane |
+| `--vram-experts 0.3` + 4 GB ring in VRAM (`DS4_RING_DEVICE=1 DS4_RING_MB=4096`) | 29.80 s (267.86) | the ring path runs, but it carries only the VRAM set |
+| `--experts 1` | 14.01 s (569.52) | ⇒ 5 extra experts cost 15.75 s |
+| `--cpu-threads 1` (the lane keeps its experts, one worker) | >8.4 min, killed | ⇒ the lane is ~95 % of the expert phase |
+
+**The bottleneck is the CPU lane, not the link and not the matrix engines.**  The engine's own docs say it: the
+experts that do not fit in graphics memory "are computed on the CPU, read in place from the model files"; the
+planner assigns `n_exp - n_vram` to the lane unconditionally (ds4_model.cu, the placement print), and with 32 GB of
+VRAM only 620-2,500 of 15,360 experts get a slot (4-16 %), so ~121 GB of expert weights are multiplied by 24 AVX2
+threads every chunk (the i9-13900K has no AVX-512).
+
+Two measurements that close the other candidates:
+
+* PCIe is healthy: a 1 GiB pinned copy does **37.77 GB/s host->device and 51.11 GB/s device->host** (60 % / 81 % of
+  PCIe 5.0 x16's 63 GB/s a direction).  The endpoint's `2.5 GT/s x1` link registers are wrong on this hardware
+  (intel/compute-runtime#980 says so and measured 14.41 GB/s behind the same switch); pageable host memory costs
+  another 25 % (28.15 GB/s).
+* XMX is already in use: oneMKL's fp16 GEMM does **108.8 TFLOPS** with fp32 readout and **123.3 TFLOPS** with fp16
+  out (2048x2048x5120), i.e. matrix-engine rates even with `compute_type::f32`.
+
+So 268-270 tok/s is this engine's ceiling at 8K **on a 32 GB card**: dense ~11 s (1.36 ms a token) plus the lane's
+~18.9 s.  Getting past it needs the routed experts on the GPU - the design xolotl-sycl reached in its step 5/11
+(arena in USM host + direct async DMA, the lane's share moved to the card) - which the `DS4_RING_DEVICE` scaffold
+here does not do yet: its ring carries the VRAM set only.
+
 ## 7. Runbook for the first run after the reboot
 
 ```sh
