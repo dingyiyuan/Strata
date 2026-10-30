@@ -1006,3 +1006,11 @@ already on.
 
 The target is 24.5 s (325 tok/s): the remaining ~2.7 s in steady state is the sparse attention (5.7 s of an 8K prompt at
 ~10 TFLOPS), and the plan for it is docs section 17 (per-cell scoring first, oneMKL batched GEMM second).
+
+### Usability on the Q2_K pack: the chat answer is right
+
+```
+chat.ids ("What is the capital of France?")  ->  ": The capital of France is Paris."     (n=24, 0 resets)
+```
+Measured on `/data/models/dsv41-i8test/pack-q2k-all` with the same flags as the 8K runs, so the faster pack is not a
+quality regression: the requantized Q2_K experts answer correctly.
