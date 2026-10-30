@@ -801,3 +801,21 @@ So the next experiment is cheap and does not depend on any deprecated tool: `exp
 on one or two layers (the tool takes the type by name), `patch_pack_experts` as before, and then a port of
 `ggml-sycl/mmq.cpp` behind `DS4_EXPERT_MMQ` - plain SYCL, no migration step, entered per expert row range.
 Its cost against the dp4a path is what `DS4_PROF`'s per-type TFLOPS line will show.
+
+### Q2_K works end to end, and the kernel to port is small
+
+`expert_requant --layers 0-1 --gu Q2_K --down Q2_K` wrote 8.5 GB for 2304 expert tensors in 2m36s (20 CPU-minutes, 8
+threads), `patch_pack_experts` built `/data/models/dsv41-i8test/pack-q2k` (file 6, all six present), and the engine ran it:
+
+| pack | 2K prompt | note |
+|---|---:|---|
+| original (IQ2_XXS / IQ2_XS / IQ1_M) | 12 673 ms = 157.5 tok/s | |
+| Q2_K on two layers | 14 363 ms = 139.0 tok/s | the 8.5 GB override was cold (and Q2_K is +24% bytes) |
+
+Same first token, no error, 0 engine resets - so a Q2_K pack is a drop-in for the engine's own paths, which is what the
+MMQ route needs as its fallback.
+
+And the kernel to port is small: in `ggml-src/ggml-sycl/mmq.cpp` the Q2_K path is `allocate_tiles_q2_K` (18 lines),
+`load_tiles_q2_K` (~30) and `ggml_mul_mat_q2_K_q8_1_sycl` (115), on top of the shared q8_1 quantizer and the tile
+helpers - roughly 300-400 lines to lift into a port file with a plain signature
+(weights, rows, cols, float activations, count, out, queue) instead of ggml's tensor metadata.
