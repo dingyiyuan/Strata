@@ -225,29 +225,32 @@ int main(int argc, char** argv) {
                 errors.push_back("open " + files[(size_t) t.file].path);
                 continue;
             }
-            std::vector<uint8_t> srcrow(srb), dstrow(drb);
+            // one read a tensor: a row at a time made the syscalls the bottleneck (5 MB/s against 55)
+            std::vector<uint8_t> srcbuf((size_t) srb * (size_t) t.rows), dstbuf((size_t) drb * (size_t) t.rows);
             std::vector<float> fr((size_t) t.cols);
             int64_t wrote = 0;
+            if (::pread(fd_in, srcbuf.data(), (size_t) srb * (size_t) t.rows, t.off) !=
+                (ssize_t) ((size_t) srb * (size_t) t.rows)) {
+                std::lock_guard<std::mutex> lk(mu);
+                errors.push_back("short read " + t.name);
+                ::close(fd_in);
+                continue;
+            }
             for (int64_t r = 0; r < t.rows; ++r) {
-                const int64_t off = t.off + (int64_t) r * (int64_t) srb;
-                if (::pread(fd_in, srcrow.data(), srb, off) != (ssize_t) srb) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    errors.push_back("short read " + t.name);
-                    break;
-                }
-                ts->to_float(srcrow.data(), fr.data(), t.cols);
-                if (ggml_quantize_chunk((enum ggml_type) dst, fr.data(), dstrow.data(), 0, 1, t.cols, nullptr) != drb) {
+                const uint8_t* srcrow_p = srcbuf.data() + (size_t) r * srb;
+                uint8_t* dstrow_p = dstbuf.data() + (size_t) r * drb;
+                ts->to_float(srcrow_p, fr.data(), t.cols);
+                if (ggml_quantize_chunk((enum ggml_type) dst, fr.data(), dstrow_p, 0, 1, t.cols, nullptr) != drb) {
                     std::lock_guard<std::mutex> lk(mu);
                     errors.push_back("quantize " + t.name);
                     break;
                 }
-                if (::pwrite(fd_out, dstrow.data(), drb, placed[i].second + (int64_t) r * (int64_t) drb) !=
-                    (ssize_t) drb) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    errors.push_back("short write " + t.name);
-                    break;
-                }
                 wrote += (int64_t) drb;
+            }
+            if (::pwrite(fd_out, dstbuf.data(), (size_t) drb * (size_t) t.rows, placed[i].second) !=
+                (ssize_t) ((size_t) drb * (size_t) t.rows)) {
+                std::lock_guard<std::mutex> lk(mu);
+                errors.push_back("short write " + t.name);
             }
             ::close(fd_in);
             const size_t n = done.fetch_add(1) + 1;
