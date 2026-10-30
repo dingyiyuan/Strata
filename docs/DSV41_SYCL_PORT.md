@@ -716,3 +716,19 @@ Consequence: the two int8 roads are both blocked for now - the ESIMD kernels cra
 SYCL build (it needs ggml-cuda's `common.cuh`/`mmq.cuh`/`quantize.cuh` migrated, and `dpct` was lost with the /tmp reboot).
 Everything else stays as it was: the engine runs the dp4a path (8K 29.4 s, 271 tok/s) with the VRAM ring, and the
 requantized test pack (IQ2_S/IQ4_NL) is ready for whichever int8 path becomes usable.
+
+### The AOT bmg-g31 build of the int8 kernels fails too - the ESIMD route is closed for now
+
+`i8_probe` rebuilt in the AOT `bmg-g31` tree (`build-sycl`, the one that also sets `STRATA_XMX_SG16`) dies even earlier
+than the JIT build's: it prints through the synthetic blob's size and never reaches the layout, i.e. it faults around the
+device allocations/copies that the JIT build got through.  Two toolchains, one and the same kernels, crashes in different
+places, and no backtrace from gdb: this is an ESIMD/codegen problem in kernels that were never exercised on this machine
+(`esimd_moe.dp.cpp`'s header already records an IGC that died on 77 of them for bmg-g31).
+
+So of the two roads to int8 tensor cores for the experts:
+* the ESIMD ones: **closed** until someone debugs ESIMD on this driver/compiler pair;
+* llama.cpp's MMQ: **closed by tooling** - it needs ggml-cuda's `common.cuh`/`mmq.cuh`/`quantize.cuh` migrated, `dpct`
+  is gone, and `apt.repos.intel.com/dpcpp-ct/**` answers 403 to every path (the oneAPI 2026 install no longer carries it).
+
+Which leaves the non-kernel work for the next 2x: the sparse attention (5.7 s of an 8K prompt) and the expert stage's
+~1.95 s of pipeline waits - both on the engine's existing, working paths.
