@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 
 #include <chrono>
+#include <string>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,8 +39,19 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const int n = argc > 1 ? std::atoi(argv[1]) : 128;
     const int reps = argc > 2 ? std::atoi(argv[2]) : 20;
-    // (a stand-alone program should not go through dpct's dev_mgr: it picks a default device and can come up empty)
-    sycl::queue q{sycl::device::get_devices(sycl::info::device_type::gpu).at(0)};
+    // the device by name: with no ONEAPI_DEVICE_SELECTOR the list starts with the integrated GPU, and dpct's dev_mgr
+    // came up empty on some runs
+    sycl::device dev;
+    for (const auto& d : sycl::device::get_devices()) {
+        if (!d.is_gpu()) continue;
+        const std::string nm = d.get_info<sycl::info::device::name>();
+        if (nm.find("B70") != std::string::npos && nm.find("level-zero") == std::string::npos) { dev = d; break; }
+    }
+    if (!dev.is_gpu()) {
+        std::printf("no Arc Pro B70 among %zu devices\n", sycl::device::get_devices().size());
+        return 2;
+    }
+    sycl::queue q{dev};
     std::printf("device: %s   acts %d   reps %d\n", q.get_device().get_info<sycl::info::device::name>().c_str(), n, reps);
 
     // the weights: a deterministic pattern, quantized to Q2_K by ggml itself

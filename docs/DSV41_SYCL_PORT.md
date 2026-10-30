@@ -881,3 +881,15 @@ so its queue creation needs sorting before the number is repeated.
 
 Next: fix the probe's data and device selection, re-measure at 30 and 128 activation rows, then wire `mat_q2k` into
 `run_set` behind `DS4_EXPERT_MMQ` (the switch, the 16-expert grouping and the Q2_K test pack are all in place).
+
+#### Probe repeated: the kernel times at 8.7-14.6 TFLOPS, its numbers are not validated yet
+
+With the device picked by name (the probe no longer goes through dpct's dev_mgr, which came up empty on some runs) and
+`quantize_row_q8_1_sycl<quantize_q8_1>(x, xq, kx, rows, pad512(kx), queue)` checked against its signature, one Q2_K expert
+(2304 x 5120) x 128 activation rows measures **0.206 ms a launch = 14.6 TFLOPS** (an earlier run of the same binary
+shape: 0.348 ms = 8.7).  The weights decode sanely (min -0.107, max 0.111, no non-finites).
+
+What is still wrong is the probe's own check, not the kernel: it compares `dst[0]` against a CPU dot and gets NaN on the
+GPU side and 7.4e16 on the CPU side, so either my reference loop or my reading of the kernel's dst layout
+(`dst[n][nrows_x]`, row stride `nrows_dst`) is off.  Until that check passes, the 8.7-14.6 TFLOPS is a timing, not a
+verified GEMM - so the next step stays "make the probe agree with a CPU reference", then wire `mat_q2k` into `run_set`.
