@@ -1093,3 +1093,31 @@ DSH 侧看到的是 3 × `pi-ai stream idle timeout after 900000ms`。
 实测 39.9K 预填充 91.8 s（434 tok/s）、API 全链路 27.9K 69 s 通、**0 reset**。
 
 **遗留**：单 chunk 的内存/显存上限（chunk 再大要验）；decode 仍 3.3–3.9 tok/s（带宽锁死，见 HANDOFF-attention.md）。
+
+## §21 多 chunk 死锁：待修（优先级最高，2026-10-30 深夜）
+
+**状态**：B70 在 22:28:23 被内核判定 wedged（48K prompt + chunk 65536 + ctx 393216
+触发 NEO `bindless_heaps_helper.cpp:69 Abort` → 泄漏作业 → `guc_exec_queue_timedout_job`）。
+服务 `dsv41.service` 已 **stop + disable**，`--prefill-chunk` 已回 40960。重启后恢复。
+
+**已确认的失败包络**（全部实测，见 §20 表）：单 chunk ≤ ~40,960 行 ✓；≥2 chunk ✗；>40,960 行 ✗。
+
+**chunk 划分算法**（`forward_chunks`，ds4_model.dp.cpp:11036）：
+```cpp
+nc  = (n + chunk - 1) / chunk;          // chunk = --prefill-chunk
+per = (n + nc - 1) / nc;                // 行数平均分到每个 chunk
+// 例：n=7981, chunk=8192 -> nc=1, per=7981   —— 唯一被验证过的形状
+//     n=15962             -> nc=2, per=7981   —— 死锁
+//     n=39905             -> nc=5, per=7981   —— 死锁
+```
+
+**下一轮调试步骤（重启后，不需要猜）**
+1. 先用现有 `hang` 探针（`.tmp/hangprobe.sh`，io 冻结后自动 gdb dump 全部线程栈）跑
+   16K（2 chunk）→ 拿到 worker 线程卡在哪一行（`flow_pump` / `copy_ahead` / `run_dev_layers`）；
+2. 对照 `run_dev_chunks`（10327）与 layer-major 路径（`c.lm`，10142）：多 chunk 时
+   `lm_begin/lm_end`、`fl_T`、`chunk_rec/chunk_done` 的生命周期是重点怀疑对象
+   （`flow_spec(c, 0, ...)` 只喂 chunk 0 的条目；`c.lm` 走 `run_dev_layers`）；
+3. 环境变量二分（不用改代码）：`DS4_YOCO=0`（关跳层）、`DS4_FLOW_PUMP_WAIT=0`、
+   `DS4_RING_DEVICE=0`（host ring）、`DS4_HOST_COPY=0`（回到队列拷贝）各跑一次 16K，
+   哪一个不卡就锁定那一层逻辑；
+4. 修好后必须验证：16K / 32K / 43.5K 三个长度都跑通且首 token 与单 chunk 版一致。
