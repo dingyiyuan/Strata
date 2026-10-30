@@ -1600,7 +1600,7 @@ void block_max_kernel_wrapper(const float *__restrict score, long long stride,
 }
 
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
-constexpr int kAttTile = 64;
+constexpr int kAttTile = 128;   // [port] 64 -> 128: half the loop passes over the key rows (the score tile is 512 B, so no smem cost)
 
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the

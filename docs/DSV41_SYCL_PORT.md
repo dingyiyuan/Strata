@@ -1014,3 +1014,11 @@ chat.ids ("What is the capital of France?")  ->  ": The capital of France is Par
 ```
 Measured on `/data/models/dsv41-i8test/pack-q2k-all` with the same flags as the 8K runs, so the faster pack is not a
 quality regression: the requantized Q2_K experts answer correctly.
+
+### The attention score tile is not the lever
+
+`kAttTile` 64 -> 128 (half the loop passes over the key rows, the score tile is 512 B so no shared-memory cost):
+8K on the Q2_K pack gives 27 524 ms (290.0 tok/s) against 27 241 ms (293.0) with 64 - no gain, slightly worse, inside the
+run-to-run spread.  So the 5.7 s of attention is not loop overhead: it is the per-key dot (16 multiply-adds) plus the
+32-lane reduction that upstream #3248 replaces with per-cell scoring, and that rewrite (docs section 17) remains the way to
+the last 2.7 s of the 24.5 s target.
