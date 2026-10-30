@@ -819,3 +819,30 @@ And the kernel to port is small: in `ggml-src/ggml-sycl/mmq.cpp` the Q2_K path i
 `load_tiles_q2_K` (~30) and `ggml_mul_mat_q2_K_q8_1_sycl` (115), on top of the shared q8_1 quantizer and the tile
 helpers - roughly 300-400 lines to lift into a port file with a plain signature
 (weights, rows, cols, float activations, count, out, queue) instead of ggml's tensor metadata.
+
+### llama.cpp's SYCL MMQ compiles standalone in two defines - no dpct, no port
+
+```
+icpx -fsycl -std=c++17 -fsyntax-only \
+  -DGGML_SYCL_WARP_SIZE=32 -DGGML_SYCL_TARGET=INTEL \
+  -I<llama.cpp>/ggml/src/ggml-sycl -I<llama.cpp>/ggml/include -I<llama.cpp>/ggml/src -I<llama.cpp>/include \
+  <llama.cpp>/ggml/src/ggml-sycl/mmq.cpp
+=> 0 errors
+```
+
+So the kernel is usable as-is: add `ggml-sycl/mmq.cpp` (upstream file, unmodified) plus `quantize.cpp` and `common.cpp`
+from the same directory to a port library, and reach the `static` kernels through one small TU that
+`#include "mmq.cpp"` and appends a plain entry:
+
+```cpp
+// sycl/src/dsv41/mmq_entry.dp.cpp
+#include "mmq.cpp"      // (the pinned checkout's file, so its static kernels are in this TU)
+void ds4_mmq_q2k(const void* w, const void* q8_1, float* dst, int ncols, int nrows, int n, dpct::queue_ptr q) {
+    ggml_mul_mat_q2_K_q8_1_sycl(w, q8_1, dst, ncols, nrows, n, /*nrows_y*/ n, /*nrows_dst*/ nrows, q);
+}
+```
+
+The tile sizes come from `ggml_sycl_info().devices[id].cc`: Xe2 takes the `VER_GEN13` branch (the largest tiles,
+`MMQ_X_Q2_K_RDNA2`), so a probe first prints that branch's numbers on the B70 before anything is wired into `run_set`.
+The activations need `quantize_mmq_q8_1` (ggml-sycl/quantize.cpp), not ggml's own q8_1, because MMQ reads the row layout
+that pads to 512 values.
