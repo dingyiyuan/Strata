@@ -1228,3 +1228,22 @@ pinned(38.9) → 约 60–70 ms/token ≈ **14–15 tok/s**；63 GB/s 理想值 
 VRAM 账：`--max-context 65536` → caches 0.06 GB、93 MiB 空闲；`--max-context 393216` → caches
 **0.36 GB**、0 MiB 空闲。**384K 上下文在显存上是可行的（KV 在 host），真正的墙是那个 2^16 的 bug。**
 → 明天第一件事：在 attention / 分页 KV / indexer 里找按 16 位宽索引 position 的地方（65,536 正好是 2^16）。
+
+### §21.6 早晨那次"还是不行"的真因：冷页缓存 + silence 看门狗（2026-10-31 07:45）
+日志：`reading the prompt: 48,480 tokens, 810 s so far`（一个 chunk 都没读完）→
+`the engine did not finish the request … within 955 s; the server ended the engine`（exit -9），
+连续三次重试同样的死法。**不是死锁，是冷读太慢**：隔夜页缓存被清空，Q2_K 包 209 GB 装不进 188 GB 内存，
+cold 每次都要从 NVMe 重读 ~176 GB/chunk，一个 chunk 超过 955 s 静默 → `engine_silence_s` 杀掉。
+
+**修法（已生效）**
+1. `engine_silence_s: 3600`（配置项，原来 955）；
+2. **pack 换回 IQ2（`dsv41-iq2xxs-pack-real`，164 GB，装得进 188 GB 内存）**——冷读只发生一次，
+   之后全在页缓存里；
+3. `--idle-unload 3600`、`--max-context 393216`、`--prefill-chunk 40960`。
+
+**实测（IQ2 包）**
+| 场景 | 时间 |
+|---|---:|
+| 重启后第一次请求（引擎加载 237 s + 49,310 token 预填充 152 s） | 391 s |
+| 之后**新的** 49,657 token prompt | **147.5 s (≈340 tok/s)** |
+| 同一个 prompt 再发（会话缓存命中） | **3.0 s** |
