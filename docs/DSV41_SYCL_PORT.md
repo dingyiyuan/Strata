@@ -1184,3 +1184,23 @@ SYCL 端口上从未被跑过**，死锁就在这里。
 阈值在 48K–77K 之间，未定位。上限挡在 65,536，DSH 侧也会提前压缩。
 
 **当前 DSH 体验（实测）**：第 1 轮 ~110 s 出首字；之后每轮 ~2 s 出首字，decode 3.4 tok/s（仍是唯一的硬瓶颈）。
+
+### §21.4 PCIe 带宽真相（2026-10-31 00:45，独立探针实测）
+```
+H2D pinned    38.9 GB/s      D2H pinned    54.1 GB/s      (512→256 MiB, best of 5)
+H2D pageable   9.9 GB/s      D2H pageable  10.5 GB/s
+```
+**引擎自己的 `probe_pcie_h2d_gbps()` 用的是 pageable 内存**（源码里 `pin_source=false` 是单卡默认，
+注释说 pinned 快 1.7×，我们这里是 **3.9×**）→ 它把这张卡记成 9.5 GB/s，`pcie_frac` 也跟着按慢速算。
+探针：`.tmp/pcie/bw2.cpp`（`icpx -fsycl -O2 bw2.cpp -o bw2`）。
+
+**decode 的账**：3.36 tok/s = 297 ms/token，其中 `head wait`（队列收尾，真正在 GPU 上跑完的时间）
+**267 ms**，layers 30 ms、磁盘 38.5 MB/token（其余专家字节来自页缓存）。按 ~2.5 GB/token 折算
+实际有效带宽 ≈ **8.4–9.9 GB/s = pageable 档**。也就是说 **decode 正跑在慢的那条路上**：
+pinned(38.9) → 约 60–70 ms/token ≈ **14–15 tok/s**；63 GB/s 理想值 → 45 ms ≈ 22 tok/s。
+
+**下一步（decode 提速的具体动作）**
+1. 引擎启动探针改成 `pin_source=true`（或加环境变量强制），让 `pcie_frac` 按 38.9 GB/s 算；
+2. 把 decode 专家流经的 host 侧缓冲换成 **pinned（malloc_host）staging** 再进 ring
+   （目前大概率是页缓存/mmio 直接被 kernel 读 → 跑在 9.9 GB/s）；
+3. 用同一个 `--n 32` 的 decode 钱夹验证：`head wait` 应从 267 ms 掉到 ~70 ms。
