@@ -620,3 +620,35 @@ those kernels take - gate/up to **IQ2_S** (2.5 bpw against today's 2.06) and dow
 (4.5 bpw) as the alternative for down - and wire the calls above into `run_set`.  `tools/dsv41/pack_gguf.py`'s table
 already carries IQ2_S (22), Q2_0 and IQ4_NL (20), and `tools/dsv41/dense_requant.py` is the requantizer.  That skips the
 header migration entirely, and the kernels are the ones the port tuned for this card (the file records B70 numbers).
+
+## 16. The int8 DPAS expert path, wired (DS4_EXPERT_I8)
+
+`sycl/src/dsv41/expert_i8.dp.cpp` puts a group of experts through the port's own Battlemage int8 kernels
+(`sycl/src/prefill/esimd_moe.dp.cpp`, s8 8x16x32 DPAS, built into a small `strata_i8_dsv41` library that the dsv41 engine
+links; option `STRATA_SYCL_DSV41_EXPERT_I8`, on by default, and the run-time switch `DS4_EXPERT_I8` is off by default):
+
+```
+run_set -> ds4port::i8_set(sa, gu_type, d_type, cnt, n, c.x16 + row*D, D, c.y + row*D, D, queue)
+           i8::make_layout(cnt)                       the group's rows per expert (<= 16 experts a call)
+           i8::workspace(lo, K, n_ff, ws)             int8 activation tiles + scales (library-owned)
+           i8::quantize_rows(c.x16, ...)              FP16 activations -> int8 tiles
+           i8::gate_up(gu_type, blob[], up_off, ...)  -> GU F32 interleaved [rows][2*n_ff]
+           i8::swiglu_quantize(GU, ...)               -> hq/dh
+           i8::down(d_type, blob[], down_off, ...)    -> c.y directly (F32 [rows][n_embd])
+```
+`blob[i]` is the expert's own quantized blob in the ring (`wbase + i*stride + trellis[0]`), `up_off`/`down_off` are the
+other two tensor offsets relative to it.  It returns false for anything the kernels do not cover, and `run_set` then keeps
+the dp4a path - no behaviour change unless the switch is on *and* the pack's types match.
+
+Measured today, 2K prompt, same binary:
+
+| run | time |
+|---|---:|
+| `DS4_EXPERT_I8=1` (this pack: IQ2_XXS / IQ2_XS / IQ1_M -> fallback) | 12 813 ms (155.8 tok/s) |
+| default (no variable) | 12 654 ms (157.7 tok/s) |
+
+i.e. the wiring runs end to end, falls back exactly as designed, and costs nothing when off (0 engine resets either way).
+To make it *pay*, the experts must be in the types `gate_up` takes (`IQ3_S / IQ3_XXS / IQ2_S`) and `down` takes
+(`IQ4_NL / Q2_0`) - the next step is to requantize a slice of the pack (`tools/dsv41/pack_gguf.py` carries IQ2_S 22,
+IQ4_NL 20 and Q2_0; `tools/dsv41/dense_requant.py` is the requantizer), verify the first token against today's, and then
+run the 8K number.

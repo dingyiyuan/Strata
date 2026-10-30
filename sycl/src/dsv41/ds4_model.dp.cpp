@@ -73,8 +73,15 @@ extern "C" void ds4_busy_end();
 #define strtok_r strtok_s
 #endif
 
+
 namespace strata::ds4 {
 namespace x3 = strata::dsv41k::exl3;
+// [port] the int8 DPAS expert path (expert_i8.dp.cpp)
+namespace ds4port {
+bool expert_i8_on();
+bool i8_set(const x3::SetArgs& sa, int gu_type, int d_type, const int* cnt, int n, const uint16_t* x16, int ldx,
+            float* y, int ldy, dpct::queue_ptr s);
+}
 namespace kc = strata::dsv41k::cpu;
 namespace gf = strata::dsv41k::glmf;
 namespace gg = strata::ds4::gguf;
@@ -4820,7 +4827,18 @@ struct Model::Impl {
                     ek.dev = dpct::get_current_device_id();
                     dpct::sync_barrier(ek.e0, d.st);
                 }
-                if (sa.lay.fmt == gg::kFmtMXFP4) {
+                // [port] DS4_EXPERT_I8=1: the group through the int8 DPAS kernels (expert_i8.dp.cpp) instead of dp4a;
+                // they take at most 16 experts a call and only the types of section 16, else this stays false
+                bool i8_done = false;
+                if (ds4port::expert_i8_on() && sa.lay.fmt == gg::kFmtMXFP4 && sa.x16 != nullptr && sa.n_exp <= 16) {
+                    int cnt_i8[16] = {};
+                    for (int k = 0; k < sa.n_exp; ++k) cnt_i8[k] = b[i0 + k + 1] - b[i0 + k];
+                    i8_done = ds4port::i8_set(sa, gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2), cnt_i8,
+                                              sa.n_exp, c.x16 + (size_t) a * D, D, c.y + (size_t) a * D, D, d.st);
+                    if (i8_done && ekp) dpct::sync_barrier(ek.e1, d.st);
+                }
+                if (i8_done) {
+                } else if (sa.lay.fmt == gg::kFmtMXFP4) {
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     if (ekp) dpct::sync_barrier(ek.e1, d.st);
                     gg::set_down(sa, c.h16, FF, c.y, D, d.st);

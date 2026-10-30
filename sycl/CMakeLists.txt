@@ -471,7 +471,7 @@ endif()
 # dpct migration (sycl/src/dsv41/*.dp.cpp) plus the host files upstream ships as they are, and the one engine spelling of
 # a kernel launch (sycl/src/dsv41/ds4_launch.h) becomes a parallel_for.
 option(STRATA_SYCL_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41) for Intel GPUs" ON)
-option(STRATA_SYCL_DSV41_MMQ "llama.cpp's MMQ (int8 tensor cores) for the dsv41 prompt's experts" ON)
+option(STRATA_SYCL_DSV41_MMQ "llama.cpp's MMQ for the dsv41 prompt's experts (OFF: it needs ggml-cuda's common.cuh/mmq.cuh/quantize.cuh migrated first - docs section 15)" OFF)
 option(STRATA_SYCL_DSV41_EXPERT_NO_TC "the expert kernel keeps the F32 dot product instead of dpct's mma (DS4_EXPERT_NO_TC): for the A/B" OFF)
 option(STRATA_SYCL_DSV41_EXPERT_HALF2 "the expert kernel's inner product as half2 FMAs folded into F32 per 128 inputs (DS4_EXPERT_HALF2)" OFF)
 option(STRATA_SYCL_DSV41_EXL3_TC "the expert path's dpct matrix path (mma 16x8x16, half in / float out: the B70's XMX) instead of its F32 cores" OFF)
@@ -484,6 +484,7 @@ if(STRATA_SYCL_DSV41)
                       # host files (no CUDA in them): the pack report, the tokenizer/server entry, the CPU lanes
                       src/dsv41/ds4_main.cpp src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq_cpu.cpp
                       src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp src/dsv41/vendor/exl3_cpu.cpp)
+  list(APPEND _ds4 ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/expert_i8.dp.cpp)   # [port] the int8 DPAS expert path
   add_executable(strata-dsv41 ${_ds4})
   target_include_directories(strata-dsv41 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include        # the port's copies (strata/dsv41/exl3.hpp, moe_win.hpp: cudaStream_t -> queue)
@@ -533,6 +534,19 @@ if(STRATA_SYCL_DSV41)
     target_link_libraries(strata_mmq_dsv41 PUBLIC strata_core)
     target_link_libraries(strata-dsv41 PRIVATE strata_mmq_dsv41)
     message(STATUS "Strata SYCL: MMQ for strata-dsv41 from ${STRATA_GGML_DIR}/ggml/src/ggml-cuda")
+  endif()
+  option(STRATA_SYCL_DSV41_EXPERT_I8 "the int8 DPAS (Battlemage s8 8x16x32) expert kernels for the dsv41 prompt path" ON)
+  if(STRATA_SYCL_DSV41_EXPERT_I8)
+    # [port] the port's own Battlemage int8 expert kernels (sycl/src/prefill/esimd_moe.dp.cpp), pulled into the dsv41
+    # engine: its expert stage is 54% of a prompt and runs dp4a today.  DS4_EXPERT_I8=1 switches it on at run time; the
+    # kernels' type coverage is IQ3_S/IQ3_XXS/IQ2_S (gate+up) and IQ4_NL/Q2_0 (down), so a pack of those types is what
+    # makes it pay (docs/DSV41_SYCL_PORT.md section 16).
+    add_library(strata_i8_dsv41 STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/esimd_moe.dp.cpp)
+    target_include_directories(strata_i8_dsv41 PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include ${STRATA_ROOT}/third_party/ggml
+      ${STRATA_GGML_DIR}/ggml/include)
+    target_link_libraries(strata_i8_dsv41 PUBLIC strata_core)
+    target_link_libraries(strata-dsv41 PRIVATE strata_i8_dsv41)
   endif()
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 
