@@ -46,6 +46,20 @@ bool i8_set(const x3::SetArgs& sa, int gu_type, int d_type, const int* cnt, int 
     namespace i8 = strata::prefill::i8;
     if (n <= 0 || n > i8::kMaxGroup) return false;
     if (!i8::available(s)) return false;
+    static const bool dbg = std::getenv("DS4_EXPERT_I8_DBG") != nullptr;
+    // the kernels' own alignment rule, and a sanity bound on the group's rows (a wild count here would size the
+    // scratch and the output from garbage)
+    const size_t up_off0 = sa.lay.trellis[1] - sa.lay.trellis[0];
+    const size_t down_off0 = sa.lay.trellis[2] - sa.lay.trellis[0];
+    if (sa.lay.trellis[1] < sa.lay.trellis[0] || sa.lay.trellis[2] < sa.lay.trellis[1] || (up_off0 & 3) != 0 ||
+        (down_off0 & 3) != 0)
+        return false;
+    if (dbg) {
+        std::fprintf(stderr, "ds4 i8: n=%d K=%d ff=%d wbase=%p stride=%zu trellis=%zu,%zu,%zu up_off=%zu down_off=%zu\n",
+                     n, sa.n_embd, sa.n_ff, (const void*) sa.wbase, sa.stride, (size_t) sa.lay.trellis[0],
+                     (size_t) sa.lay.trellis[1], (size_t) sa.lay.trellis[2], up_off0, down_off0);
+        std::fflush(stderr);
+    }
     const int K = sa.n_embd, FF = sa.n_ff;
     int32_t c32[i8::kMaxGroup] = {};
     int64_t rows = 0;
@@ -54,6 +68,12 @@ bool i8_set(const x3::SetArgs& sa, int gu_type, int d_type, const int* cnt, int 
         rows += cnt[i];
     }
     if (rows <= 0) return true;   // nothing to do (handled)
+    if (dbg) {
+        std::fprintf(stderr, "ds4 i8: rows=%lld cnt=", (long long) rows);
+        for (int i = 0; i < n; ++i) std::fprintf(stderr, "%d%s", cnt[i], i + 1 == n ? "\n" : ",");
+        std::fflush(stderr);
+    }
+    if (rows > 16 * 4096) return false;   // (a group of 16 experts of a 8K chunk at most)
     i8::Layout lo{};
     i8::make_layout(lo, c32, n);
     i8::Workspace ws{};
