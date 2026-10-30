@@ -1121,3 +1121,18 @@ per = (n + nc - 1) / nc;                // 行数平均分到每个 chunk
    `DS4_RING_DEVICE=0`（host ring）、`DS4_HOST_COPY=0`（回到队列拷贝）各跑一次 16K，
    哪一个不卡就锁定那一层逻辑；
 4. 修好后必须验证：16K / 32K / 43.5K 三个长度都跑通且首 token 与单 chunk 版一致。
+
+### §21.1 定位到具体路径（2026-10-30 23:20，读代码）
+`lm_begin()`（ds4_model.dp.cpp:10887）在 **单卡 + run.T.size() >= 2（≥2 chunk）+ flow 开**
+时返回 true → 多 chunk 一律走 **layer-major 路径**（`run_dev_layers`，10142），而单 chunk 走
+chunk-major（10373 的 `for k / for il` 循环）。上一会话所有基准都是单 chunk → **layer-major 在
+SYCL 端口上从未被跑过**，死锁就在这里。
+
+**已经存在的开关**：`DS4_LAYER_MAJOR=0` → `lm_begin` 直接返回 false → 多 chunk 退回 chunk-major
+（每个 chunk 各自把专家再读一遍，2 个 chunk = 2× 文件读，但走的是已验证的单 chunk 代码）。
+
+**下一步试验（重启后第一件事）**：16K prompt + `DS4_LAYER_MAJOR=0`；通了就拿这个当必修的第 1 步
+（哪怕慢一点），再去修 layer-major 本身。
+
+**方法论教训（今天三条命换的）**：kill 掉卡在 GPU 队列里的引擎 = 下一次作业超时 → wedge。
+所以调试死锁**必须**在引擎内部加超时自毁（把挂死变成干净的 error 返回），而不是外部 kill。
