@@ -1204,3 +1204,27 @@ pinned(38.9) → 约 60–70 ms/token ≈ **14–15 tok/s**；63 GB/s 理想值 
 2. 把 decode 专家流经的 host 侧缓冲换成 **pinned（malloc_host）staging** 再进 ring
    （目前大概率是页缓存/mmio 直接被 kernel 读 → 跑在 9.9 GB/s）；
 3. 用同一个 `--n 32` 的 decode 钱夹验证：`head wait` 应从 267 ms 掉到 ~70 ms。
+
+### §21.5 两道墙：磁盘会话（端口没实现）+ 65,536 token 上限（2026-10-31 01:00）
+
+**① KV 落硬盘：引擎有这个能力，但这个 SYCL 端口没实现。**
+上游有 session files（`--slot-save-path`，`POST /slots/0?action=save|restore`，跨重启有效，
+约 **1.2 GB / 63K token**）；实测本端口回
+`ERR unsupported command 'SAVE' (GEN, GENI, STOP and QUIT)` —— 端口只移植了 GEN/GENI/STOP/QUIT。
+另外要说清楚：**活动 KV 不可能放硬盘**（每个 token 的注意力都要读它，盘的延迟是 ms 级，
+现在 KV 是 host-paged、VRAM 里只放窗口），能落盘的只有"会话快照"。
+→ 想跨重启复用长 prompt，需要把上游的 SAVE/RESTORE 移植进来（工作量：一个命令 + slot 序列化）。
+
+**② 上下文墙在 ~65,536 token（2^16），不是 VRAM。**
+实测（chunk-major，全部单卡）：
+| prompt | chunk | chunk 数 | 结果 |
+|---:|---:|---:|---|
+| 48,000 | 40960 | 2 | ✓ 109.7 s |
+| **64,000** | 32768 | 2 | **✓ 144.7 s / 442.4 tok/s** |
+| 72,000 | 40960 | 2 | ✗ 死锁 |
+| 72,000 | 16384 | 5 | ✗ 死锁（所以**不是 rows/chunk 的问题**） |
+| 76,837 | 40960 | 2 | ✗ 死锁 |
+
+VRAM 账：`--max-context 65536` → caches 0.06 GB、93 MiB 空闲；`--max-context 393216` → caches
+**0.36 GB**、0 MiB 空闲。**384K 上下文在显存上是可行的（KV 在 host），真正的墙是那个 2^16 的 bug。**
+→ 明天第一件事：在 attention / 分页 KV / indexer 里找按 16 位宽索引 position 的地方（65,536 正好是 2^16）。
