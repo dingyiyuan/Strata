@@ -652,3 +652,24 @@ To make it *pay*, the experts must be in the types `gate_up` takes (`IQ3_S / IQ3
 (`IQ4_NL / Q2_0`) - the next step is to requantize a slice of the pack (`tools/dsv41/pack_gguf.py` carries IQ2_S 22,
 IQ4_NL 20 and Q2_0; `tools/dsv41/dense_requant.py` is the requantizer), verify the first token against today's, and then
 run the 8K number.
+
+### The requantized test pack (tools/dsv41/expert_requant.cpp, patch_pack_experts.py)
+
+To make the int8 DPAS kernels pay, the experts have to be in types they decode.  Two new tools do that from the pack
+itself (no original checkpoint, no big copy):
+
+```
+# 8 layers of experts: gate/up (w1,w3) -> IQ2_S, down (w2) -> IQ4_NL, through ggml's own decoders and quantizer
+build-sycl-jit/expert_requant PACK OUT.bin OUT.json --layers 0-7 --gu IQ2_S --down IQ4_NL --jobs 8
+# a pack that points those tensors at the new file and symlinks everything else (shards, engram, tokenizer)
+python tools/dsv41/patch_pack_experts.py --pack PACK --out TESTPACK --override OUT.bin --json OUT.json
+```
+`expert_requant` reads the pack's `tensors.txt` (`file`/`t` lines), resolves the shards through `ds4.txt`'s `model_dir`,
+decodes each row with `ggml_get_type_traits(src)->to_float`, encodes it with `ggml_quantize_chunk` into the target type,
+and writes a 4096-aligned override file plus `{name: [type, offset, bytes]}`.  `patch_pack_experts.py` copies the two
+text files, symlinks every referenced file, appends the override as a new `file` index and rewrites those `t` lines -
+a per-layer test bed (8 layers is 20% of the experts, ~43 GB of IQ2_S/IQ4_NL against 8.6 MB an expert at IQ2_XXS).
+
+The types are the intersection of what the int8 kernels take (`IQ3_S / IQ3_XXS / IQ2_S` for gate+up, `IQ4_NL / Q2_0` for
+down) and what the engine's own paths already decode (`ds4_iq.cpp`'s `supported()`: IQ2_S yes, IQ4_NL yes, Q2_0 no), so
+a layer that the kernels do not take still runs on dp4a - the pack can be mixed.
