@@ -785,3 +785,19 @@ Path from here, in order:
 
 The requantized test pack (IQ2_S / IQ4_NL) is not needed for this route: llama.cpp's MMQ takes this pack's own
 IQ2_XXS / IQ2_XS bytes.
+
+### Correction, same day: the SYCL MMQ is K-quants only - so the pack has to move to Q2_K
+
+`ggml-src/ggml-sycl/mmq.cpp`'s switch covers `Q2_K Q3_K Q4_0 Q4_1 Q4_K Q5_0 Q5_1 Q5_K Q6_K Q8_0` and **no i-quant**
+(`grep -c iq2_xxs` = 0).  The i-quants exist only in the CUDA MMQ (`ggml-cuda/mmq.cuh`, the one our
+`sycl/src/prefill/moe_mmq.dp.cpp` wraps), which is what needs SYCLomatic.
+
+The way through is therefore the type, not the tool: **Q2_K** is 2.5625 bpw against this pack's IQ2_XXS's 2.06 - about
++24% of expert bytes - and it is
+* in the SYCL MMQ's switch (int8 tensor cores, the kernels the Intel backend ships), and
+* in the engine's own `ds4_iq.cpp supported()` list (`kQ2_K`), so a Q2_K pack also runs the dp4a path and the CPU lane.
+
+So the next experiment is cheap and does not depend on any deprecated tool: `expert_requant` with `--gu Q2_K --down Q2_K`
+on one or two layers (the tool takes the type by name), `patch_pack_experts` as before, and then a port of
+`ggml-sycl/mmq.cpp` behind `DS4_EXPERT_MMQ` - plain SYCL, no migration step, entered per expert row range.
+Its cost against the dp4a path is what `DS4_PROF`'s per-type TFLOPS line will show.
