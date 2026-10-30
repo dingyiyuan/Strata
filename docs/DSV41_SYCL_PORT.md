@@ -732,3 +732,29 @@ So of the two roads to int8 tensor cores for the experts:
 
 Which leaves the non-kernel work for the next 2x: the sparse attention (5.7 s of an 8K prompt) and the expert stage's
 ~1.95 s of pipeline waits - both on the engine's existing, working paths.
+
+## 17. The attention, next (5.7 s of an 8K prompt)
+
+The prompt's attention is `ds4_kernels.dp.cpp`'s `sparse_attn_packed_kernel<G>` (dispatched from `sparse_attn()`, the
+prompt path takes the `G=4` instantiation at `ds4_kernels.dp.cpp:4814`): grid `(heads/G, T)`, 256 threads, one token and
+G heads a block, keys walked in tiles of `kAttTile = 64` staged 16 rows at a time into BF16 local memory
+(`kStage = 16`).  Per key row each warp computes one head's 512-value dot: every lane holds 16 q values and 4 words of
+the staged key row, so the dot costs 16 multiply-adds and then a sub-group reduction over 32 lanes - **the reduction,
+not the arithmetic, is the per-key overhead.**
+
+Arithmetic: an 8K prompt attends ~640 keys (top-512 + a 128 window) for each of T x heads, QK over 576 values plus PV
+over 512, which is ~57 TFLOP across 40 layers.  At 5.7 s that is ~10 TFLOPS - a scalar kernel's rate, on a card whose
+oneMKL fp16 GEMM does 95 (measured) and whose XMX does the same work with 16x16x16 tiles.
+
+Two designs to try, in order of cost:
+
+1. **Per-cell scoring** (upstream Niko1221/Strata#3248, `qsa_prompt_attn_percell`, 2.0-2.2x on the same card): one
+   work-item owns a key row and computes all G heads' dots with it, so no cross-lane reduction per key; the score
+   matrix lands in local memory and the softmax/PV pass reads it.  The q values for the block's heads sit in local
+   memory once (G x 512 halves = 4 KB), and the reduction moves to one per (token, head) instead of one per key.
+2. **oneMKL for QK and PV**: gather the selected key rows for a batch of tokens into the packed buffer the kernel
+   already builds, then `gemm` (X) x (K)^T into the score buffer, a softmax kernel, and a second `gemm` for PV.  The
+   gather is the cost (640 rows x 576 halves per token), which is why the per-cell rewrite comes first.
+
+Both keep the numerics within FP32 reassociation (upstream measured KL 3.9e-10 against the old kernels at 8K), and the
+existing kernel stays behind a switch for the A/B.
