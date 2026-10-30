@@ -968,3 +968,19 @@ So the skip is worth **9.2 s of an 8K prompt (26%)** and it does not move the fi
 the output - which is the architecture described in the model's own documentation.  The 25.7 s baseline therefore already
 contains the CED optimisation; the 1.2 s left to the 24.5 s target has to come from elsewhere (parameter sweeps first,
 the attention kernel after that).
+
+### Two things the chunk sweep taught, and a cache-size warning
+
+1. **`--prefill-chunk 4096` hangs** on this build and pack: the process sat in a `hrtimer_nanosleep` poll loop with the GPU
+   at 0 MHz and `rchar` frozen at 186 GB for minutes, i.e. the same family of non-returning waits that 16384 hits
+   (docs section 14).  It had to be killed (it ignores SIGTERM) and cost one engine reset.  8192 stays the working size,
+   and the sweep should not go below it.
+2. **The all-Q2_K pack does not fit in this machine's page cache**: 170 GB of Q2_K experts + 39 GB of dense weights =
+   209 GB against 188 GB of RAM, so the 25 704 ms / 310.5 tok/s figure is a *warm* number - the run right after a full
+   warm-up.  In steady state the two compete and a single 8K prompt re-reads ~186 GB from NVMe, which is why the same
+   binary then takes many minutes.  The IQ2 pack (125 GB total) fits, so its 29 439 ms is the reproducible figure and the
+   Q2_K advantage is conditional on a warmed cache.
+
+So the honest state at 8K is: **29.4 s reproducible (IQ2), 25.7 s warm-cache (Q2_K)** - the second one is faster because of
+I/O locality, not because of a kernel.  A fair comparison needs both packs measured back to back, which is the next step,
+and the 24.5 s target has to be met in the reproducible configuration.
