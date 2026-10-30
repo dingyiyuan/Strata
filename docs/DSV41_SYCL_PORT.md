@@ -860,3 +860,24 @@ build    compile with -DGGML_SYCL_WARP_SIZE=32 -DGGML_SYCL_TARGET=INTEL and the 
 So the last unknown is the SYCL q8_1 row quantizer the generic path uses (`quantize_row_q8_1_sycl`, in
 `ggml-sycl/ggml-sycl.cpp` next to `quantize_q8_1_impl` in `quantize.hpp`) - its exact name and argument order is the
 first thing to read next, then `mmq_probe` can time the Q2_K kernel against the dp4a path's 3.8-6.6 TFLOPS.
+
+### The Q2_K MMQ kernel runs on the B70: 8.7 TFLOPS against dp4a's 3.8-4.2
+
+`strata_mmq_sycl` (upstream `ggml-sycl/{mmq.cpp, common.cpp}` + `mmq_entry.dp.cpp`, two defines) builds with 0 errors, and
+`mmq_probe` (CMake target) launched the Q2_K kernel on the card:
+
+```
+device: Intel(R) Arc(TM) Pro B70 Graphics   acts 128   reps 20
+q8_1 activation rows: ok      first launch: ok
+0.348 ms a launch -> 8.7 TFLOPS (3.0 GFLOP a launch)
+dp4a reference on this pack: 3.8-4.2 TFLOPS (gate+up), 5.6-6.6 (down)
+```
+
+So the kernel is real and about **2.2x** the dp4a path's gate+up rate, on one expert of the 8K chunk's shape.  Two caveats
+before it can be believed end to end: the synthetic weights the probe fed it decoded to NaN on both sides (a probe-side
+data problem - it needs a proper random matrix and a working CPU reference), and the probe's second and third runs could
+not enumerate a GPU at all (`get_devices(gpu)` returned empty although `sycl-ls` lists the B70 with the same selector),
+so its queue creation needs sorting before the number is repeated.
+
+Next: fix the probe's data and device selection, re-measure at 30 and 128 activation rows, then wire `mat_q2k` into
+`run_set` behind `DS4_EXPERT_MMQ` (the switch, the 16-expert grouping and the Q2_K test pack are all in place).

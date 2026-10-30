@@ -554,6 +554,26 @@ if(STRATA_SYCL_DSV41)
       ${STRATA_GGML_DIR}/ggml/include ${STRATA_ROOT}/third_party/ggml)
     target_link_libraries(i8_probe PRIVATE strata_i8_dsv41 strata_core ggml-base)
   endif()
+  option(STRATA_SYCL_DSV41_MMQ_SYCL "llama.cpp's own SYCL MMQ (ggml-sycl) for the dsv41 prompt's experts" ON)
+  if(STRATA_SYCL_DSV41_MMQ_SYCL)
+    # [port] the pinned checkout's hand-written SYCL MMQ, compiled as it is: two defines and its own include dir are all
+    # it needs (verified: -fsyntax-only = 0 errors).  mmq_entry.dp.cpp includes mmq.cpp so its static Q2_K kernel is
+    # reachable, and adds the plain quantize/mmq calls the expert path wants.
+    set(_ggml_sycl ${STRATA_GGML_DIR}/ggml/src/ggml-sycl)
+    add_library(strata_mmq_sycl STATIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/mmq_entry.dp.cpp
+      ${_ggml_sycl}/common.cpp)   # (quantize is header-only there)
+    target_compile_definitions(strata_mmq_sycl PRIVATE GGML_SYCL_WARP_SIZE=32 GGML_SYCL_TARGET=INTEL)
+    target_include_directories(strata_mmq_sycl PRIVATE
+      ${_ggml_sycl} ${STRATA_GGML_DIR}/ggml/include ${STRATA_GGML_DIR}/ggml/src ${STRATA_GGML_DIR}/include
+      ${STRATA_GGML_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
+    target_link_libraries(strata_mmq_sycl PUBLIC strata_core ggml-base)
+    target_link_libraries(strata-dsv41 PRIVATE strata_mmq_sycl)
+    add_executable(mmq_probe ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench/mmq_probe.cpp)
+    target_include_directories(mmq_probe PRIVATE ${STRATA_GGML_DIR}/ggml/src/ggml-sycl
+      ${STRATA_GGML_DIR}/ggml/include ${STRATA_GGML_DIR}/ggml/src ${STRATA_ROOT}/include)
+    target_link_libraries(mmq_probe PRIVATE strata_mmq_sycl strata_core ggml-base)
+  endif()
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 
   # upstream's i-quant expert gate (tests/dsv41/iq_expert_test.cpp): the card's kernels against ggml's decode of the same
