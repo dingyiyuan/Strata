@@ -1033,3 +1033,32 @@ is documented in the source as no-gain on other hardware too.
 With `kAttTile` also ruled out, the 5.7 s of attention is exactly the per-key dot plus its 32-lane reduction, and the only
 way to the last 2.7 s of the target is the per-cell rewrite (section 17): one work-item a key row, computing every head's
 dot against it, so the reduction happens once per (token, head) instead of once per key row.
+
+## 19. The local API service (`dsv41.service`, port 8160)
+
+The engine's `--serve` is a stdio protocol; `serve/server.py` is the HTTP/OpenAI front end.  A user unit now runs it for
+this pack, **lazily** (no model until the first request) and with a **5-minute idle unload**:
+
+```
+~/.config/systemd/user/dsv41.service
+  ExecStart=/bin/bash -c 'source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 &&
+    exec python3 -m serve.server --engine strata --config /data/models/dsv41-iq2xxs-pack-real/strata-server.json \
+      --host 127.0.0.1 --port 8160 --lazy --idle-unload 300'
+  systemctl --user enable --now dsv41.service     # enabled: comes back after a reboot
+```
+
+Verified in this session:
+```
+GET /v1/models            -> {"id": "deepseek-v4.1-flash-abliterated-iq2xxs", "status": {"value": "unloaded"}}   (no load)
+POST /v1/chat/completions -> loads on demand, answered in 15 s            (status then {"value": "loaded"})
+service log               -> "model unloaded; the first request loads it ..." / "unloads after 300.0 s without requests"
+```
+Both the OpenAI (`/v1/chat/completions`) and the Anthropic (`/v1/messages`) shapes are served, context 393216, no API key,
+127.0.0.1 only.  The client-visible model id is `deepseek-v4.1-flash-abliterated-iq2xxs`.
+
+For DSH, add it as an OpenAI-compatible provider: base URL `http://127.0.0.1:8160/v1`, that model id, no key - the
+provider must be registered in DSH's own settings, which the web UI owns (the config files under ~/.dsh are per-profile
+and not a place to write blind).
+
+`systemctl --user stop dsv41.service` frees the card; the unit's `KillSignal=SIGINT` is deliberate because the engine
+ignores SIGTERM.
