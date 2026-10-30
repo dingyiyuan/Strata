@@ -943,3 +943,28 @@ The OOR is the scratch: a 8K chunk's expert group can hold thousands of rows, an
 (8 192 rows x 2 x 2 304 x 4 B = 151 MB) on a card that is already holding the 2 GB ring and the dense weights in VRAM.
 The fix (built, not yet measured) walks the group in 512-row windows, so the scratch stays ~20 MB; the card took the reset
 and is still enumerated, so the measurement is the next thing to do.
+
+### Correction: the CED / long-prompt skip *is* real, and the engine already implements it as "yoco"
+
+My earlier note ("the CED claim is disproved") was wrong, and the reason is worth keeping: `DS4_PREFILL_LAYERS` made
+`run_set` skip **every** row of layers 20-39, while the architecture only skips the *early chunks* of a long prompt and
+keeps a tail window.  The engine has exactly that mechanism already:
+
+```
+ds4_model.dp.cpp:10979  yoco_mode()   (DS4_YOCO / STRATA_DS4_PROMPT_SKIP, on by default)
+:1032                   kYocoMin = 1024   the fewest rows worth skipping
+:4422-4434              a long prompt's early chunks run the layers from yoco on as kv_only (no experts), and the cut
+                        chunk keeps the tail: keep = (nl - yl) * (win - 1) + win = 20 * 127 + 128 = 2668 rows
+```
+
+Measured on the all-Q2_K pack at 8K, same prompt, same binary:
+
+| configuration | time | tok/s | first token |
+|---|---:|---:|---|
+| default (yoco on) | **25 704 ms** | **310.5** | 1 |
+| `DS4_YOCO=0` (skip off) | 34 916 ms | 228.6 | 1 |
+
+So the skip is worth **9.2 s of an 8K prompt (26%)** and it does not move the first token - the tail window is what keeps
+the output - which is the architecture described in the model's own documentation.  The 25.7 s baseline therefore already
+contains the CED optimisation; the 1.2 s left to the 24.5 s target has to come from elsewhere (parameter sweeps first,
+the attention kernel after that).
