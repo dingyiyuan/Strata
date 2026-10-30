@@ -515,3 +515,46 @@ What the census does show is where the prompt's launches go: the **dequantize** 
 is the next thing to measure: `DS4_DENSE_PROF=1` on the 2K prompt splits the dense half into dequantize and GEMM.
 
 The switches stay (all off by default, no effect on the engine): `..._EXL3_TC`, `..._EXPERT_NO_TC`, `..._EXPERT_HALF2`.
+
+## 15. The next build: the prompt's experts through llama.cpp's MMQ (int8 tensor cores)
+
+The engine already compiles llama.cpp's MMQ (ggml-cuda `mmq.cuh`, MIT) for the Qwen path:
+`sycl/src/prefill/moe_mmq.dp.cpp` (320 lines) + `include/strata/prefill/moe_mmq.hpp`.  Its API is already the shape the
+dsv41 expert flow has, so this is a wiring job, not a kernel project:
+
+```
+mmq::built() / supported(int ggml_type) / fits(int ggml_type, int64_t w_rows)
+mmq::matrix_bytes(type, rows, cols)        one expert's gate+up or down weights, in `type`
+mmq::q8_bytes(rows, cols)                  its q8_1 activations (row padded to 512)
+mmq::quantize(x, ids, xq, type, cols, ld, rows, stream)     activations -> q8_1_mmq
+mmq::quantize_scatter(x, slot, src, xq, type, cols, ld, tokens, k_used, stream)   k_used x fewer quantizations
+struct Product { const void* w; int type; int64_t w_rows, w_cols; size_t expert_bytes; int n;
+                 const void* xq; const int32_t* bounds; const int32_t* ids;
+                 int64_t total_rows, max_rows; float* dst; int64_t ld_dst; ... };
+Context::run(const Product&, void* stream)      one launch: expert e's rows [bounds[e], bounds[e+1]) x its matrix
+mmq::swiglu(gu, h, rows, n_ff, interleaved, stream)
+mmq::gather_native / gather_strata_q2            gate|up / down gathered from a blob (one launch per expert)
+```
+
+`supported()` covers `Q2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS`.  **IQ1_M is not covered** (nor by
+upstream llama.cpp), and our pack has IQ1_M layers - those keep the dp4a kernels until the experts are requantized
+(`tools/dsv41/` already packs and requantizes).
+
+Where it plugs in: `run_set()` in `sycl/src/dsv41/ds4_model.dp.cpp`.  For `sa.lay.fmt != kFmtMXFP4` it calls
+`x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st)` and `x3::set_down(sa, c.h16, FF, c.y, D, d.st)`, which
+dispatch by ggml type into `ds4_iq`'s dp4a kernels.  An MMQ branch there needs: (a) the q8_1 activation buffer (per
+layer, `q8_bytes`) filled by `mmq::quantize` with `ids = c.row_tok + a`; (b) one `Product` per matrix - our blob keeps
+gate, up and down as three separate tensor sections (`l.lay.trellis[0..2]`), while the Qwen path feeds one
+`[2*n_ff, n_embd]` gate+up matrix, so the first version issues three `Product`s (gate, up, down) instead of one and runs
+`swiglu` in F32; (c) `fits(type, w_rows)` before every launch (llama.cpp's tile choice aborts the process when nothing
+fits); (d) the output is F32 into `c.y`, so `h16` (the F16 hidden the down product reads) is produced by the swiglu
+step from the gate/up outputs instead of by `set_gate_up`.
+
+Why this is the next 2x: the expert stage is 54% of an 8K prompt (16.2 s of 30 s), the dp4a kernels reach 3.9-6.6
+TFLOPS, and int8 XMX is a different unit (the same one that makes oneMKL's fp16 GEMM 95 TFLOPS).  Expect ~3x on the
+IQ2_XXS/IQ2_XS layers first (about half the expert time), then all of it once IQ1_M is requantized: 8K ~19-24 s
+(325-410 tok/s) against today's 29.4 s.
+
+Verify with, in this order: the 8K prompt's first token id against today's (`--ids @bench/8k.ids --n 1`), the chat
+prompt ("capital of France" -> Paris), then `DS4_PROF=1` for the per-type TFLOPS (it now prints per ggml type and
+should show the MMQ types at a new rate).
