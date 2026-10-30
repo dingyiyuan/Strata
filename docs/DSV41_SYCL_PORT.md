@@ -673,3 +673,25 @@ a per-layer test bed (8 layers is 20% of the experts, ~43 GB of IQ2_S/IQ4_NL aga
 The types are the intersection of what the int8 kernels take (`IQ3_S / IQ3_XXS / IQ2_S` for gate+up, `IQ4_NL / Q2_0` for
 down) and what the engine's own paths already decode (`ds4_iq.cpp`'s `supported()`: IQ2_S yes, IQ4_NL yes, Q2_0 no), so
 a layer that the kernels do not take still runs on dp4a - the pack can be mixed.
+
+### First end-to-end run of the requantized test pack (2026-10-30, 11:2x)
+
+The 8-layer requantized pack loads and runs:
+
+```
+pack /data/models/dsv41-i8test/pack     9216 expert tensors on IQ2_S (w1,w3) / IQ4_NL (w2), 43.6 GB, 6 files present
+2K prompt, dp4a (no switch)             12 916 ms = 154.5 tok/s   (the original pack: 12 654 ms)
+2K prompt, DS4_EXPERT_I8=1              SIGSEGV in the first expert group (and a ccs engine reset)
+```
+
+So the data side is done and verified (a mixed pack loads and is no slower), and the remaining work is a plain bug in
+`expert_i8.dp.cpp`'s first call - the suspects, in order: `sa.lay.trellis[]` for the IQ2_S/IQ4_NL tensors does not give
+the gate/up/down section offsets the way the dp4a path reads them (my `up_off = trellis[1] - trellis[0]`, `down_off =
+trellis[2] - trellis[0]`, `blob[i] = wbase + i*stride + trellis[0]`), the `cnt`/`Layout` for a group whose rows per expert
+are uneven, and the shared `static float* gu` scratch being taken while the queue is still busy with the previous group.
+Debug recipe for next time: one layer only (`--layers 0`), `DS4_EXPERT_I8=1` with a single-expert group (a 96-token
+prompt), and print `rows`, `n`, `trellis[]`, `stride` before the first launch.
+
+Also learned: the pack's `file` indices must be **contiguous** (a `file 9` after `file 5` makes the loader read a
+directory and fail with "cannot map"), a relative `file` name resolves against `ds4.txt`'s `model_dir` (an absolute one
+is prefixed too), and the type names in `tensors.txt` are upper case - three things the tools now do.

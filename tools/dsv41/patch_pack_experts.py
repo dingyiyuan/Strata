@@ -71,7 +71,11 @@ def main() -> int:
         if p.exists() and not (out / extra).exists():
             os.symlink(p.resolve(), out / extra)
 
-    files.append((args.file_index, str(pathlib.Path(args.override).resolve())))
+    # the pack resolves every `file` name against ds4.txt's model_dir (an absolute one included: it is prefixed
+    # too), so the override is named relative to it - the same form the engram stub line uses
+    ov = pathlib.Path(args.override).resolve()
+    name = os.path.relpath(ov, model_dir)
+    files.append((args.file_index, name))
     n_done = 0
     lines = ["file %d %s" % (i, name) for i, name in sorted(files)]
     for t in tensors:
