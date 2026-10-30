@@ -471,6 +471,7 @@ endif()
 # dpct migration (sycl/src/dsv41/*.dp.cpp) plus the host files upstream ships as they are, and the one engine spelling of
 # a kernel launch (sycl/src/dsv41/ds4_launch.h) becomes a parallel_for.
 option(STRATA_SYCL_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41) for Intel GPUs" ON)
+option(STRATA_SYCL_DSV41_MMQ "llama.cpp's MMQ (int8 tensor cores) for the dsv41 prompt's experts" ON)
 option(STRATA_SYCL_DSV41_EXPERT_NO_TC "the expert kernel keeps the F32 dot product instead of dpct's mma (DS4_EXPERT_NO_TC): for the A/B" OFF)
 option(STRATA_SYCL_DSV41_EXPERT_HALF2 "the expert kernel's inner product as half2 FMAs folded into F32 per 128 inputs (DS4_EXPERT_HALF2)" OFF)
 option(STRATA_SYCL_DSV41_EXL3_TC "the expert path's dpct matrix path (mma 16x8x16, half in / float out: the B70's XMX) instead of its F32 cores" OFF)
@@ -509,6 +510,29 @@ if(STRATA_SYCL_DSV41)
   endif()
   if(STRATA_SYCL_DSV41_EXL3_TC)
     set_property(SOURCE ${_ds4_exl3} APPEND PROPERTY COMPILE_DEFINITIONS "EXL3_TC=1")
+  endif()
+  if(STRATA_SYCL_DSV41_MMQ)
+    # [port] llama.cpp's MMQ (ggml-cuda mmq.cuh, MIT) for the prompt's routed experts: dpct's migration of
+    # src/prefill/moe_mmq.cu plus the few host symbols of ggml-cuda.cu it references.  The .cuh headers come from the
+    # pinned llama.cpp checkout the build already takes ggml from.
+    strata_resolve(_ds4_mmq src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu)
+    # ggml-common.h's CUDA branch wants half/half2 from CUDA's own cuda_fp16.h (ggml-common.h:39): the same
+    # header set sycl/tools/get-cuda-headers.sh fetches for dpct
+    set(STRATA_CUDA_HEADERS_DIR "$ENV{CUDA_HEADERS}" CACHE PATH "CUDA headers for ggml-common.h")
+    if(NOT STRATA_CUDA_HEADERS_DIR AND EXISTS ${STRATA_ROOT}/../cuda-headers/include)
+      set(STRATA_CUDA_HEADERS_DIR ${STRATA_ROOT}/../cuda-headers/include)
+    endif()
+    add_library(strata_mmq_dsv41 STATIC ${_ds4_mmq})
+    target_include_directories(strata_mmq_dsv41 PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src ${STRATA_GGML_DIR}/ggml/include
+      ${STRATA_ROOT}/include ${STRATA_ROOT}/third_party/ggml)
+    if(STRATA_CUDA_HEADERS_DIR)
+      target_include_directories(strata_mmq_dsv41 PRIVATE ${STRATA_CUDA_HEADERS_DIR})
+    endif()
+    target_link_libraries(strata_mmq_dsv41 PUBLIC strata_core)
+    target_link_libraries(strata-dsv41 PRIVATE strata_mmq_dsv41)
+    message(STATUS "Strata SYCL: MMQ for strata-dsv41 from ${STRATA_GGML_DIR}/ggml/src/ggml-cuda")
   endif()
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 

@@ -558,3 +558,31 @@ IQ2_XXS/IQ2_XS layers first (about half the expert time), then all of it once IQ
 Verify with, in this order: the 8K prompt's first token id against today's (`--ids @bench/8k.ids --n 1`), the chat
 prompt ("capital of France" -> Paris), then `DS4_PROF=1` for the per-type TFLOPS (it now prints per ggml type and
 should show the MMQ types at a new rate).
+
+### 2026-10-30: MMQ is not in the SYCL build at all - the blocker is llama.cpp's ggml-cuda headers
+
+`strata::prefill::mmq` looks ready (`sycl/src/prefill/moe_mmq.dp.cpp`, `include/strata/prefill/moe_mmq.hpp`, per-type
+`mul_mat_q_case<GGML_TYPE_IQ2_XXS>` ...), but `sycl/CMakeLists.txt` **never compiles it**: the SYCL build only carries the
+stub `Context::run(const Product&, void*) {}` from `sycl/src/prefill/prefill.cpp:78`, so `mmq::built()` is false for every
+SYCL target including the Qwen engine.
+
+Wiring it in is done (`strata_mmq_dsv41`, `sycl/CMakeLists.txt`, option `STRATA_SYCL_DSV41_MMQ`, linked into
+`strata-dsv41`; include paths: `include/`, the llama.cpp checkout's `ggml/src/ggml-cuda`, `ggml/src`, `ggml/include`, and
+`STRATA_CUDA_HEADERS_DIR` for `cuda_fp16.h`).  With that, the compilation now reaches llama.cpp's own CUDA headers and
+stops on their warp intrinsics:
+
+```
+ggml/src/ggml-cuda/common.cuh:129: use of undeclared identifier '__syncwarp'
+ggml/src/ggml-cuda/common.cuh:418: use of undeclared identifier '__trap'
+ggml/src/ggml-cuda/common.cuh:459: use of undeclared identifier '__shfl_xor_sync'
+ggml/src/ggml-cuda/common.cuh:502: use of undeclared identifier '__all_sync'
+```
+
+`moe_mmq.dp.cpp` is dpct's migration of `moe_mmq.cu`, but it still includes the **unmigrated** `common.cuh`, `mmq.cuh` and
+`quantize.cuh` - so this path needs those three headers migrated as well (dpct, then the same fixups.py treatment the
+rest of the port got).  That is the real cost of MMQ, and the next session's first job.
+
+The two int8/DPAS expert paths that *are* built do not help this card: `sycl/src/prefill/esimd_moe.dp.cpp` compiles to
+its non-ESIMD stub (`available() == false`), and `sycl/src/prefill/xmx_moe.dp.cpp` takes **F16** weights
+(`grouped_f16(X, W, cnt, n, Y, N, K)`) and its own comment says Battlemage is 7-11% slower with it (it defaults on only
+for Alchemist).
