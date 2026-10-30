@@ -1062,3 +1062,34 @@ and not a place to write blind).
 
 `systemctl --user stop dsv41.service` frees the card; the unit's `KillSignal=SIGINT` is deliberate because the engine
 ignores SIGTERM.
+
+## §20 多 chunk 预填充死锁 —— DSH 挂不起来的真因（2026-10-30 夜，实测）
+
+**现象**：8160 服务上，DSH 的每次请求（system prompt + tools = **39,646 token**）都停在
+`reading the prompt: 39,646 tokens, N s so far`，数字永不前进；服务端 `engine_silence_s`（955 s）
+到点后 **SIGKILL** 引擎（日志 `the engine had stopped (exit code -9)`），每次击杀都带走一次
+`Engine reset: engine_class=ccs` + `bcs`（19:14 / 19:50 / 20:20 三次，正好对应三次尝试）。
+DSH 侧看到的是 3 × `pi-ai stream idle timeout after 900000ms`。
+
+**根因（用 CLI 复现，与 serve 无关）**：`--prefill-chunk 8192` 下，任何需要 **≥2 个 chunk** 的 prompt 都会死锁：
+
+| prompt | chunk | 结果 |
+|---|---:|---|
+| 7,981 (8K) | 8192 → 1 chunk | **23.8 s / 334.67 tok/s** ✓ |
+| 15,962 (16K) | 8192 → 2 chunks | 200 s 无输出，io 冻结 → kill ✗ |
+| 39,905 (40K, Q2_K pack) | 8192 → 5 chunks | io 冻在 186 GB rchar → kill ✗ |
+| 39,905 (40K, IQ2 pack) | 8192 → 5 chunks | io 冻在 139 GB rchar → kill ✗ |
+| **39,905 (40K)** | **40960 → 1 chunk** | **91.8 s / 434.58 tok/s** ✓ |
+| 27,867 (API, 单 chunk) | 65536 | **69 s 读完 = 404 tok/s**，0 reset ✓ |
+
+死锁时：主线程在 `forward_chunks`（ds4_model.dp.cpp:11128）里 50 ms 轮询等 device worker 空闲；
+某个 worker 卡在 Level Zero 队列（gdb: `libze_intel_gpu` cond_wait），另一个线程空转 100% CPU；
+`/proc/<pid>/io` 的 rchar/read_bytes 完全冻结。**这不是慢，是死锁。**
+
+**教训（最重要的一条）**：上一会话所有基准（2K/4K/8K）**都是单 chunk**，多 chunk 路径从未被跑过。
+
+**已落地的修法**：`/data/models/dsv41-iq2xxs-pack-real/strata-server.json` 的 `--prefill-chunk`
+从 8192 改成 **65536**（备份 `strata-server.json.bak-20261030`）→ 只要 prompt ≤ 64K token 就是单 chunk，
+实测 39.9K 预填充 91.8 s（434 tok/s）、API 全链路 27.9K 69 s 通、**0 reset**。
+
+**遗留**：单 chunk 的内存/显存上限（chunk 再大要验）；decode 仍 3.3–3.9 tok/s（带宽锁死，见 HANDOFF-attention.md）。
