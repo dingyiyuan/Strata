@@ -586,3 +586,37 @@ The two int8/DPAS expert paths that *are* built do not help this card: `sycl/src
 its non-ESIMD stub (`available() == false`), and `sycl/src/prefill/xmx_moe.dp.cpp` takes **F16** weights
 (`grouped_f16(X, W, cnt, n, Y, N, K)`) and its own comment says Battlemage is 7-11% slower with it (it defaults on only
 for Alchemist).
+
+### Round 2: dpct is gone, and the int8 DPAS kernels that ARE built want different quant types
+
+Two findings, one of which changes the route:
+
+1. **dpct no longer exists on this machine** (the extracted `dpcpp-ct` lived under /tmp and the 22:24 reboot took it),
+   so "migrate llama.cpp's `common.cuh` / `mmq.cuh` / `quantize.cuh`" starts with re-fetching the
+   `intel-oneapi-dpcpp-ct-2025.3` .deb (~a few hundred MB, `dpkg-deb -x`, no root: `sycl/tools/get-cuda-headers.sh`
+   shows the pattern).
+
+2. **The int8 DPAS expert kernels that our binary already contains are Battlemage-tuned and complete**
+   (`sycl/src/prefill/esimd_moe.dp.cpp`, compiled: `STRATA_I8_NO_ESIMD` is not in build.ninja), and their API is exactly
+   the shape of `run_set` - one group, expert blob pointers, int8 activations:
+
+```
+i8::make_layout(lo, cnt, n)                                the group's rows per expert
+i8::workspace(lo, K, n_ff, ws, stream)                     int8 tiles + scales, library-owned, grow-only
+i8::quantize_rows(const uint16_t* X, lo, K, xq, dx, s)     FP16 rows -> int8 tiles  (the engine has c.x16)
+i8::gate_up(gu_type, blob[], up_off, n_ff, lo, K, xq, dx, GU, s)    GU FP32 interleaved [row][2*n_ff]
+i8::swiglu_quantize(GU, lo, n_ff, hq, dh, s)
+i8::down(d_type, blob[], down_off, n_embd, lo, n_ff, hq, dh, Dm, s) Dm FP32 [row][n_embd] = our c.y
+```
+
+with `choose_mode()` defaulting to **auto (int8) on a Battlemage device when the kernels are in the binary and run** -
+our B70 is bmg-g31 and the device probe asks for the s8 8x16x32 DPAS that Xe2 has.
+
+**But their type coverage is not ours**: `gate_up` handles `IQ3_S, IQ3_XXS, IQ2_S` and `down` handles `IQ4_NL, Q2_0`
+(esimd_moe.dp.cpp:981 and :1018), while this pack's experts are `IQ2_XXS / IQ2_XS / IQ1_M`.
+
+So the cheapest route to int8 tensor cores is now a **data-side change**: requantize the pack's experts into the types
+those kernels take - gate/up to **IQ2_S** (2.5 bpw against today's 2.06) and down to **Q2_0** (2.56 bpw), `IQ4_NL`
+(4.5 bpw) as the alternative for down - and wire the calls above into `run_set`.  `tools/dsv41/pack_gguf.py`'s table
+already carries IQ2_S (22), Q2_0 and IQ4_NL (20), and `tools/dsv41/dense_requant.py` is the requantizer.  That skips the
+header migration entirely, and the kernels are the ones the port tuned for this card (the file records B70 numbers).
