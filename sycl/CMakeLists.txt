@@ -547,6 +547,12 @@ if(STRATA_SYCL_DSV41)
       ${STRATA_GGML_DIR}/ggml/include)
     target_link_libraries(strata_i8_dsv41 PUBLIC strata_core)
     target_link_libraries(strata-dsv41 PRIVATE strata_i8_dsv41)
+    # the same kernels on a synthetic 2-expert layout: a fast loop for expert_i8.dp.cpp, and too small a footprint to
+    # take the card with it if it crashes
+    add_executable(i8_probe ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench/i8_probe.cpp)
+    target_include_directories(i8_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include
+      ${STRATA_GGML_DIR}/ggml/include ${STRATA_ROOT}/third_party/ggml)
+    target_link_libraries(i8_probe PRIVATE strata_i8_dsv41 strata_core ggml-base)
   endif()
   message(STATUS "Strata SYCL: strata-dsv41 (DeepSeek-V4.1) is built from ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
 

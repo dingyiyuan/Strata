@@ -695,3 +695,24 @@ prompt), and print `rows`, `n`, `trellis[]`, `stride` before the first launch.
 Also learned: the pack's `file` indices must be **contiguous** (a `file 9` after `file 5` makes the loader read a
 directory and fail with "cannot map"), a relative `file` name resolves against `ds4.txt`'s `model_dir` (an absolute one
 is prefixed too), and the type names in `tensors.txt` are upper case - three things the tools now do.
+
+### The int8 DPAS kernels crash on this toolchain (i8_probe, 2026-10-30 13:1x)
+
+`sycl/tools/bench/i8_probe.cpp` (CMake target `i8_probe`) drives the same call sequence on a synthetic 2-expert layout
+(IQ2_S gate/up, IQ4_NL down, ~28 MB) - small enough that a crash leaves the card usable.  It gets through
+
+```
+available: 1   battlemage: 1        (the B70's s8 8x16x32 DPAS is detected)
+workspace: ok                        xq/dx/hq/dh allocated
+step 1: quantize_rows               ok
+step 2: gate_up                     SIGSEGV (process killed, ~1 ccs engine reset each time)
+```
+and it does the same with one expert and 8, 16 or 32 rows, so it is not my geometry: `i8::gate_up` itself dies on this
+machine's toolchain.  These kernels have never been exercised here (the port's Qwen engine would have used them, but we
+only ever built and ran the dsv41 engine), and `esimd_moe.dp.cpp`'s own header notes that an older IGC died on 77 of them
+for bmg-g31 - the newer compiler builds them, but building is not running.
+
+Consequence: the two int8 roads are both blocked for now - the ESIMD kernels crash, and llama.cpp's MMQ is not in the
+SYCL build (it needs ggml-cuda's `common.cuh`/`mmq.cuh`/`quantize.cuh` migrated, and `dpct` was lost with the /tmp reboot).
+Everything else stays as it was: the engine runs the dp4a path (8K 29.4 s, 271 tok/s) with the VRAM ring, and the
+requantized test pack (IQ2_S/IQ4_NL) is ready for whichever int8 path becomes usable.
