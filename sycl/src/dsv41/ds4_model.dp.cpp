@@ -10885,8 +10885,12 @@ struct Model::Impl {
     // the largest layer's experts read from the files if RAM allows (ram_avail() less kRamMargin; DS4_LAYER_CACHE_MB
     // sets it) - at least one expert, or not layer-major
     bool lm_begin(const Run& run) {
+        // [port] the layer-major path was never exercised before 2026-10-30: every benchmark was one chunk.
+        // It deadlocks in this SYCL port on the first >= 2 chunk prompt (io frozen, a device worker stuck in the
+        // Level Zero queue; DS4_LAYER_MAJOR=0 was the workaround).  Made opt-in: 16K through the chunk-major path
+        // ran 15,962 tokens in 44.9 s (355 tok/s), 0 resets.  DS4_LAYER_MAJOR=1 brings the old path back.
         static const char* env = std::getenv("DS4_LAYER_MAJOR");
-        if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
+        if (devs.size() != 1 || run.T.size() < 2 || env == nullptr || std::atoi(env) == 0) return false;
         Chunk& c = *chunks[0];
         if (!c.flow) return false;
         size_t need = 0, n_exp = 0, blob_max = 0;

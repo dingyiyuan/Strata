@@ -1136,3 +1136,26 @@ SYCL 端口上从未被跑过**，死锁就在这里。
 
 **方法论教训（今天三条命换的）**：kill 掉卡在 GPU 队列里的引擎 = 下一次作业超时 → wedge。
 所以调试死锁**必须**在引擎内部加超时自毁（把挂死变成干净的 error 返回），而不是外部 kill。
+
+### §21.2 修好了（2026-10-30 23:55，实测）——多 chunk 死锁 = layer-major 路径
+**改动**（ds4_model.dp.cpp:10887 `lm_begin`）：layer-major 路径改成**opt-in**（`DS4_LAYER_MAJOR=1` 才用），
+默认走 chunk-major（每条 chunk 各自把专家流一遍，正是单 chunk 已经验证过的那套代码）。
+```cpp
+- if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
++ if (devs.size() != 1 || run.T.size() < 2 || env == nullptr || std::atoi(env) == 0) return false;
+```
+
+**实测（新二进制，全部 0 reset）**
+
+| prompt | chunk | chunk 数 | 结果 |
+|---|---:|---:|---|
+| 7,981 | 8192 | 1 | 24.3 s / **328.6 tok/s**（回归对照，与改前 334.7 一致） |
+| 15,962 | 8192 | 2 | 44.9 s / **355.4 tok/s**（改前：死锁） |
+| 48,000 | 40960 | 2 | 109.7 s / **437.7 tok/s**（改前：死锁/abort） |
+| 45,291（走 8160 API 全链路） | 40960 | 2 | **110 s 读完**，随后 8 token，0 reset |
+
+**服务配置**：`/data/models/dsv41-iq2xxs-pack-real/strata-server.json` → `--prefill-chunk 40960`，
+`dsv41.service` 已 enable+start。DSH 的 43.5K token 请求从"15 分钟无响应"变成"约 110 s 出首字"。
+
+**仍然待办**：layer-major 本身没修（它读专家只一遍，比 chunk-major 省一半 I/O，值得修）；
+单 chunk 上限 ~40,960 行（再多会撞 NEO 绑定堆）；decode 仍 3.2 tok/s。
