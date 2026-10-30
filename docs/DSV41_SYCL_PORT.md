@@ -758,3 +758,30 @@ Two designs to try, in order of cost:
 
 Both keep the numerics within FP32 reassociation (upstream measured KL 3.9e-10 against the old kernels at 8K), and the
 existing kernel stays behind a switch for the A/B.
+
+## 18. DPCT is not needed: llama.cpp's own SYCL backend ships a hand-written MMQ
+
+Intel deprecated DPCT after 2025.3 (SYCLomatic is the successor), and `apt.repos.intel.com/dpcpp-ct/**` is 403 - but the
+migration is no longer the plan.  The pinned llama.cpp checkout already contains an Intel-tuned, hand-written SYCL MMQ:
+
+```
+llama-cpp-dsv41/ggml/src/ggml-sycl/mmq.cpp        119 588 bytes, the quantized tensor-core matmul in plain SYCL
+llama-cpp-dsv41/ggml/src/ggml-sycl/mmq.hpp:18     void ggml_sycl_op_mul_mat_q(...)   - the one entry
+llama-cpp-dsv41/ggml/src/ggml-sycl/mmq.cpp:2987   the type switch (Q4_0 ... Q8_0 and the i-quants)
+```
+
+It is written against ggml's tensor metadata (`src0->type/ne/nb/data`) rather than CUDA, and it is **dense only** - no
+expert grouping, so the natural use is one call per expert's row range (the numbers per call are what section 14's
+profiler already reports for the dp4a path, so an A/B is direct).
+
+Path from here, in order:
+
+1. Confirm the i-quants are in that switch (`grep -c 'case GGML_TYPE_IQ2_XXS' mmq.cpp`) and whether the entry can be fed
+   a fabricated `ggml_tensor` (the dsv41 binary already links `libggml-base.a`).
+2. Measure it before integrating: a probe like `i8_probe` - one synthetic IQ2_XXS expert (2304 x 5120) x q8_1 activations
+   - and read the TFLOPS against the 3.8-4.2 the dp4a path gets.  That number decides whether the integration is worth it.
+3. If it wins, wire it into `run_set` behind `DS4_EXPERT_MMQ` (the switch and the 16-expert grouping are already there
+   from the int8 attempt), one launch per expert group, and compare the first token against today's.
+
+The requantized test pack (IQ2_S / IQ4_NL) is not needed for this route: llama.cpp's MMQ takes this pack's own
+IQ2_XXS / IQ2_XS bytes.
