@@ -16,6 +16,7 @@
 #include <cstdlib>
 
 #include "strata/dsv41/exl3.hpp"
+#include "ds4_iq.dp.hpp"   // (the engine's ggml type ids: kQ2_K = 10)
 
 namespace strata::ds4::mmq_port {
 int pad512(int k);
@@ -40,7 +41,7 @@ namespace {
 
 constexpr int QK_K_BLOCK = 256;   // Q2_K's block size
 
-bool is_q2k(int t) { return t == 14 /* GGML_TYPE_Q2_K */; }
+bool is_q2k(int t) { return t == gguf::iq::kQ2_K; }   // 10 in ggml's enum (14 is Q6_K: this used to skip the branch)
 
 // grow-only device scratch
 struct Buf {
@@ -76,49 +77,58 @@ bool mmq_ready(int gu_type, int d_type) { return is_q2k(gu_type) && is_q2k(d_typ
 
 // One group of experts (<= 16) through the Q2_K MMQ kernels.  `cnt` are the group's rows per expert, `x` points at the
 // group's first activation row (F32, ldx a row) and `y` at its first output row (F32, ldy a row).
+//
+// The group's scratch is bounded by walking the rows in windows: a 8K chunk's group can hold thousands of rows, and its
+// gate/up tile alone would be 150 MB (which is what an UR_RESULT_ERROR_OUT_OF_RESOURCES cost us on the first full run).
 bool mmq_set(const x3::SetArgs& sa, int n, const int* cnt, const float* x, int ldx, float* y, int ldy,
              dpct::queue_ptr q) {
     if (n <= 0 || n > 16) return false;
     const int K = sa.n_embd, FF = sa.n_ff;
     if (K % QK_K_BLOCK != 0 || FF % QK_K_BLOCK != 0) return false;
-    int rows = 0, max_rows = 0;
-    for (int i = 0; i < n; ++i) {
-        rows += cnt[i];
-        max_rows = std::max(max_rows, cnt[i]);
-    }
+    int rows = 0;
+    for (int i = 0; i < n; ++i) rows += cnt[i];
     if (rows <= 0) return true;
-    if (rows > 16 * 4096) return false;
 
-    const size_t xq_b = mmq_port::q8_row_bytes(K) * (size_t) rows;
-    const size_t hq_b = mmq_port::q8_row_bytes(FF) * (size_t) rows;
+    constexpr int kPass = 512;   // rows a pass, so the scratch stays ~20 MB
+    const size_t xq_b = mmq_port::q8_row_bytes(K) * (size_t) kPass;
+    const size_t hq_b = mmq_port::q8_row_bytes(FF) * (size_t) kPass;
     void* xq = need(g_xq, xq_b, q);
     void* hq = need(g_hq, hq_b, q);
-    float* gu = (float*) need(g_gu, sizeof(float) * (size_t) rows * 2 * FF, q);
-    float* h = (float*) need(g_h, sizeof(float) * (size_t) rows * FF, q);
+    float* gu = (float*) need(g_gu, sizeof(float) * (size_t) kPass * 2 * FF, q);
+    float* h = (float*) need(g_h, sizeof(float) * (size_t) kPass * FF, q);
     if (!xq || !hq || !gu || !h) return false;
 
     const uint8_t* g0 = sa.wbase + sa.lay.trellis[0];
     const size_t up_off = sa.lay.trellis[1] - sa.lay.trellis[0];
     const size_t down_off = sa.lay.trellis[2] - sa.lay.trellis[0];
-
-    mmq_port::quantize_rows(x, xq, rows, K, q);   // (the group's rows are consecutive: rows [b[i0], b[j]) of the chunk)
     const size_t xq_stride = mmq_port::q8_row_bytes(K), hq_stride = mmq_port::q8_row_bytes(FF);
-    int r0 = 0;
-    for (int e = 0; e < n; ++e) {
-        const int r = cnt[e];
-        if (r <= 0) continue;
-        const uint8_t* blob = g0 + (size_t) e * sa.stride;
-        void* bxq = (uint8_t*) xq + (size_t) r0 * xq_stride;
-        float* bgu = gu + (size_t) r0 * 2 * FF;
-        if (!mmq_port::mat_q2k(blob, bxq, bgu, K, FF, r, q)) return false;                 // gate
-        if (!mmq_port::mat_q2k(blob + up_off, bxq, bgu + FF, K, FF, r, q)) return false;    // up
-        swiglu(bgu, h + (size_t) r0 * FF, r, FF, q);
-        void* bhq = (uint8_t*) hq + (size_t) r0 * hq_stride;
-        mmq_port::quantize_rows(h + (size_t) r0 * FF, bhq, r, FF, q);
-        if (!mmq_port::mat_q2k(blob + down_off, bhq, y + (size_t) r0 * ldy, FF, K, r, q)) return false;   // down
-        r0 += r;
+
+    // the experts' row ranges in the group
+    int estart[16] = {}, eend[16] = {};
+    for (int e = 0, at = 0; e < n; ++e) {
+        estart[e] = at;
+        at += cnt[e];
+        eend[e] = at;
     }
-    (void) max_rows;
+    for (int w0 = 0; w0 < rows; w0 += kPass) {
+        const int w1 = std::min(rows, w0 + kPass);
+        const int wrows = w1 - w0;
+        mmq_port::quantize_rows(x + (size_t) w0 * ldx, xq, wrows, K, q);
+        for (int e = 0; e < n; ++e) {
+            const int s = std::max(w0, estart[e]), t = std::min(w1, eend[e]);
+            if (t <= s) continue;
+            const int r = t - s, roff = s - w0;             // this expert's rows in the pass
+            const uint8_t* blob = g0 + (size_t) e * sa.stride;
+            void* bxq = (uint8_t*) xq + (size_t) roff * xq_stride;
+            float* bgu = gu + (size_t) roff * 2 * FF;
+            if (!mmq_port::mat_q2k(blob, bxq, bgu, K, FF, r, q)) return false;                  // gate
+            if (!mmq_port::mat_q2k(blob + up_off, bxq, bgu + FF, K, FF, r, q)) return false;     // up
+            swiglu(bgu, h + (size_t) roff * FF, r, FF, q);
+            void* bhq = (uint8_t*) hq + (size_t) roff * hq_stride;
+            mmq_port::quantize_rows(h + (size_t) roff * FF, bhq, r, FF, q);
+            if (!mmq_port::mat_q2k(blob + down_off, bhq, y + (size_t) s * ldy, FF, K, r, q)) return false;   // down
+        }
+    }
     return true;
 }
 

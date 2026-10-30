@@ -924,3 +924,22 @@ Tested, not argued: `DS4_PREFILL_LAYERS=20` makes `run_set` return before the ex
 15 026 ms with all 40 layers against 9 702 ms with the first 20 (measured while a 16-thread requantization was loading the
 machine, so both are high), i.e. the expert stage is ~half of a 2K prompt and dropping 20 layers buys ~35% of wall time at
 the cost of the output.
+
+### The all-Q2_K pack: 8K in 25.7 s on the dp4a path already, and where the MMQ run broke
+
+`expert_requant --layers 0-39` finished (46 080 tensors, 170 GB, 54 min at ~52 MB/s) and `patch_pack_experts` built
+`/data/models/dsv41-i8test/pack-q2k-all` - 6 files present, and only three of them are referenced (shard 3 for the dense
+tensors, the engram, and the Q2_K override), so the pack loads with a third of the shards' I/O.
+
+```
+8K prompt, page cache warm, dp4a path:   7 981 tokens in 25 704 ms = 310.5 tok/s    (first token 1)
+8K prompt, DS4_EXPERT_MMQ=1:             UR_RESULT_ERROR_OUT_OF_RESOURCES at run_set, one ccs engine reset
+```
+
+The original IQ2 pack on the same prompt is 29 439 ms (271 tok/s), so **the Q2_K pack alone is 13% faster than the IQ2
+one**, before any MMQ.
+
+The OOR is the scratch: a 8K chunk's expert group can hold thousands of rows, and `mmq_set` sized gate/up for all of them
+(8 192 rows x 2 x 2 304 x 4 B = 151 MB) on a card that is already holding the 2 GB ring and the dense weights in VRAM.
+The fix (built, not yet measured) walks the group in 512-row windows, so the scratch stays ~20 MB; the card took the reset
+and is still enumerated, so the measurement is the next thing to do.
