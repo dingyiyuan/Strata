@@ -38,6 +38,16 @@ inline float* i8_gu(float*& p, size_t& have, size_t want, dpct::queue_ptr s) {
     return p;
 }
 
+// Are these types runnable here at all (checked once per run_set group, before any sub-group writes anything)?
+bool i8_ready(dpct::queue_ptr s, int gu_type, int d_type) {
+    namespace i8 = strata::prefill::i8;
+    // (the type test lives in gate_up/down themselves; a sub-group they refuse makes the caller redo the whole group on
+    // the dp4a path, which is correct but wasted, so a pack in the supported types is what this switch wants)
+    (void) gu_type;
+    (void) d_type;
+    return i8::available(s);
+}
+
 // One group of experts (<= i8::kMaxGroup of them, rows relative to the group) through the int8 kernels.  `x16` points at
 // the group's first activation row (F16, n_embd a row), `y` at its first output row (F32, ld y floats a row).
 // false: not applicable (the caller keeps the dp4a path); it is a silent "no" by design.

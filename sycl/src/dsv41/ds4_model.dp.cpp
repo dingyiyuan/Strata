@@ -79,6 +79,7 @@ namespace x3 = strata::dsv41k::exl3;
 // [port] the int8 DPAS expert path (expert_i8.dp.cpp)
 namespace ds4port {
 bool expert_i8_on();
+bool i8_ready(dpct::queue_ptr s, int gu_type, int d_type);
 bool i8_set(const x3::SetArgs& sa, int gu_type, int d_type, const int* cnt, int n, const uint16_t* x16, int ldx,
             float* y, int ldy, dpct::queue_ptr s);
 }
@@ -4830,11 +4831,23 @@ struct Model::Impl {
                 // [port] DS4_EXPERT_I8=1: the group through the int8 DPAS kernels (expert_i8.dp.cpp) instead of dp4a;
                 // they take at most 16 experts a call and only the types of section 16, else this stays false
                 bool i8_done = false;
-                if (ds4port::expert_i8_on() && sa.lay.fmt == gg::kFmtMXFP4 && sa.x16 != nullptr && sa.n_exp <= 16) {
-                    int cnt_i8[16] = {};
-                    for (int k = 0; k < sa.n_exp; ++k) cnt_i8[k] = b[i0 + k + 1] - b[i0 + k];
-                    i8_done = ds4port::i8_set(sa, gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2), cnt_i8,
-                                              sa.n_exp, c.x16 + (size_t) a * D, D, c.y + (size_t) a * D, D, d.st);
+                if (ds4port::expert_i8_on() && sa.lay.fmt == gg::kFmtMXFP4 && sa.x16 != nullptr &&
+                    ds4port::i8_ready(d.st, gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2))) {
+                    const int tg = gg::expert_type(sa.lay, 0), td = gg::expert_type(sa.lay, 2);
+                    bool ok = true;
+                    for (int k0 = i0; k0 < j && ok; k0 += 16) {   // (the kernels take at most 16 experts a call)
+                        const int kn = std::min(16, j - k0);
+                        int cnt_i8[16] = {};
+                        for (int k = 0; k < kn; ++k) cnt_i8[k] = b[k0 + k + 1] - b[k0 + k];
+                        x3::SetArgs sub = sa;
+                        sub.wbase = sa.wbase + (size_t) (k0 - i0) * sa.stride;
+                        sub.n_exp = kn;
+                        sub.bounds = sa.bounds + (k0 - i0);
+                        sub.row0 = b[k0];
+                        ok = ds4port::i8_set(sub, tg, td, cnt_i8, kn, c.x16 + (size_t) b[k0] * D, D,
+                                             c.y + (size_t) b[k0] * D, D, d.st);
+                    }
+                    i8_done = ok;
                     if (i8_done && ekp) dpct::sync_barrier(ek.e1, d.st);
                 }
                 if (i8_done) {
