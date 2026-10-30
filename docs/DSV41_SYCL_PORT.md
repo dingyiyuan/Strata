@@ -984,3 +984,25 @@ the attention kernel after that).
 So the honest state at 8K is: **29.4 s reproducible (IQ2), 25.7 s warm-cache (Q2_K)** - the second one is faster because of
 I/O locality, not because of a kernel.  A fair comparison needs both packs measured back to back, which is the next step,
 and the 24.5 s target has to be met in the reproducible configuration.
+
+### 8K prefill, final table for this session (same binary, same prompt, one run after another, no new resets)
+
+| configuration | time | tok/s | notes |
+|---|---:|---:|---|
+| IQ2 pack (125 GB), `--vram-experts 0.3` | 38 882 ms | 205 | cache contested by the Q2_K pack on disk |
+| IQ2 pack, second run | 34 697 ms | 230 | |
+| **Q2_K pack (209 GB working set), 0.3** | 27 431 ms | 291 | |
+| **Q2_K pack, second run** | **27 241 ms** | **293** | steady state |
+| Q2_K pack, `--vram-experts 0.5` | 27 375 ms | 292 | no effect (the ring streams anyway) |
+| Q2_K pack, `--vram-experts 0.7` | 27 188 ms | 294 | no effect |
+| Q2_K pack, warm cache (best seen) | 25 704 ms | 310.5 | right after a full warm-up |
+| Q2_K pack, `DS4_YOCO=0` | 34 916 ms | 229 | the engine's long-prompt skip is worth 9.2 s |
+| IQ2 pack, clean cache (last night's baseline) | 29 439 ms | 271 | the number to beat |
+
+So the reproducible configuration today is **the Q2_K pack at 27.2 s (293 tok/s)**, 20% better than the IQ2 pack in the
+same conditions and 8% better than last night's 29.4 s; its warm-cache best is 25.7 s.  `--vram-experts` does nothing
+(the VRAM ring streams experts rather than pinning them), `--prefill-chunk 4096` hangs, and the engine's yoco skip is
+already on.
+
+The target is 24.5 s (325 tok/s): the remaining ~2.7 s in steady state is the sparse attention (5.7 s of an 8K prompt at
+~10 TFLOPS), and the plan for it is docs section 17 (per-cell scoring first, oneMKL batched GEMM second).
