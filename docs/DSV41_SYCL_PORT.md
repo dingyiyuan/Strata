@@ -915,3 +915,12 @@ What is left is plumbing, not research: `run_set` has to issue gate (`mat_q2k` o
 quantization of its output and down (w2) per expert group, behind `DS4_EXPERT_MMQ`, using the Q2_K test pack that already
 loads (docs section 16).  The shapes are fixed: gate/up are [2304, 5120] Q2_K, down is [5120, 2304] Q2_K, and the
 activations are the layer's F32 rows (q8_1 is produced by `quantize_rows`).
+
+### Is V4.1-Flash a CED model (20 encoder + 20 decoder layers, the decoder half only seeing a 128-token tail)?
+
+Tested, not argued: `DS4_PREFILL_LAYERS=20` makes `run_set` return before the expert stage of layers 20-39, and the same
+2K prompt then gives a **different first token** (1 against 455), so those layers take part in every prompt token - the
+"computation halved" architecture description does not apply to this engine's model.  The knob does work as an ablation:
+15 026 ms with all 40 layers against 9 702 ms with the first 20 (measured while a 16-thread requantization was loading the
+machine, so both are high), i.e. the expert stage is ~half of a 2K prompt and dropping 20 layers buys ~35% of wall time at
+the cost of the output.

@@ -4790,6 +4790,15 @@ struct Model::Impl {
     bool run_set(Dev &d, Chunk &c, const Layer &l, const uint8_t *wbase,
                  int wb0, size_t stride, const int *d_bounds, const int *b,
                  int i0, int i1, int T, std::string &err) try {
+        // [port] DS4_PREFILL_LAYERS=N: layers from N up are skipped in the expert stage.  A knob for the CED claim about
+        // V4.1-Flash (20 causal-encoder + 20 decoder layers, the decoder half only seeing a 128-token tail): if that were
+        // how this engine's model behaves, skipping 20..39 would leave the first token unchanged and halve the work.
+        static const int kPfLayers = [] {
+            const char *e = std::getenv("DS4_PREFILL_LAYERS");
+            return e != nullptr && e[0] != 0 ? std::atoi(e) : 1000;
+        }();
+        if (l.il >= kPfLayers) return true;
+
         const int D = g.dim, FF = l.ffn;
         while (i0 < i1) {
             int j = i0 + 1;
