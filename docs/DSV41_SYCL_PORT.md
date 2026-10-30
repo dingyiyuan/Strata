@@ -846,3 +846,17 @@ The tile sizes come from `ggml_sycl_info().devices[id].cc`: Xe2 takes the `VER_G
 `MMQ_X_Q2_K_RDNA2`), so a probe first prints that branch's numbers on the B70 before anything is wired into `run_set`.
 The activations need `quantize_mmq_q8_1` (ggml-sycl/quantize.cpp), not ggml's own q8_1, because MMQ reads the row layout
 that pads to 512 values.
+
+#### The three anchors the port needs (measured 2026-10-30, 14:2x)
+
+```
+kernel   ggml-sycl/mmq.cpp:  static void ggml_mul_mat_q2_K_q8_1_sycl(const void* vx, const void* vy, float* dst,
+                                     int ncols_x, int nrows_x, int ncols_y, int nrows_y, int nrows_dst,
+                                     dpct::queue_ptr stream)
+caller   ggml-sycl/mmq.cpp:  ggml_sycl_op_mul_mat_q(src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i, ...)  - receives the
+                                     q8_1 activations (src1_ddq_i) from the generic mul_mat path, it does not build them
+build    compile with -DGGML_SYCL_WARP_SIZE=32 -DGGML_SYCL_TARGET=INTEL and the ggml-sycl include dir: 0 errors
+```
+So the last unknown is the SYCL q8_1 row quantizer the generic path uses (`quantize_row_q8_1_sycl`, in
+`ggml-sycl/ggml-sycl.cpp` next to `quantize_q8_1_impl` in `quantize.hpp`) - its exact name and argument order is the
+first thing to read next, then `mmq_probe` can time the Q2_K kernel against the dp4a path's 3.8-6.6 TFLOPS.
