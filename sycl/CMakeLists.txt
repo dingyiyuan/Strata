@@ -485,6 +485,7 @@ if(STRATA_SYCL_DSV41)
                       src/dsv41/ds4_main.cpp src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq_cpu.cpp
                       src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp src/dsv41/vendor/exl3_cpu.cpp)
   list(APPEND _ds4 ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/expert_i8.dp.cpp)   # [port] the int8 DPAS expert path
+  list(APPEND _ds4 ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/expert_mmq.dp.cpp)   # [port] the Q2_K SYCL MMQ expert path
   add_executable(strata-dsv41 ${_ds4})
   target_include_directories(strata-dsv41 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include        # the port's copies (strata/dsv41/exl3.hpp, moe_win.hpp: cudaStream_t -> queue)

@@ -79,6 +79,10 @@ namespace x3 = strata::dsv41k::exl3;
 // [port] the int8 DPAS expert path (expert_i8.dp.cpp)
 namespace ds4port {
 bool expert_i8_on();
+bool expert_mmq_on();
+bool mmq_ready(int gu_type, int d_type);
+bool mmq_set(const x3::SetArgs& sa, int n, const int* cnt, const float* x, int ldx, float* y, int ldy,
+             dpct::queue_ptr q);
 bool i8_ready(dpct::queue_ptr s, int gu_type, int d_type);
 bool i8_set(const x3::SetArgs& sa, int gu_type, int d_type, const int* cnt, int n, const uint16_t* x16, int ldx,
             float* y, int ldy, dpct::queue_ptr s);
@@ -4830,6 +4834,26 @@ struct Model::Impl {
                 }
                 // [port] DS4_EXPERT_I8=1: the group through the int8 DPAS kernels (expert_i8.dp.cpp) instead of dp4a;
                 // they take at most 16 experts a call and only the types of section 16, else this stays false
+                // [port] DS4_EXPERT_MMQ=1: Q2_K layers through llama.cpp's SYCL MMQ (expert_mmq.dp.cpp), 16 experts a call
+                bool mmq_done = false;
+                if (ds4port::expert_mmq_on() &&
+                    ds4port::mmq_ready(gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2))) {
+                    bool ok = true;
+                    for (int k0 = i0; k0 < j && ok; k0 += 16) {
+                        const int kn = std::min(16, j - k0);
+                        int cnt_mmq[16] = {};
+                        for (int k = 0; k < kn; ++k) cnt_mmq[k] = b[k0 + k + 1] - b[k0 + k];
+                        x3::SetArgs sub = sa;
+                        sub.wbase = sa.wbase + (size_t) (k0 - i0) * sa.stride;
+                        sub.n_exp = kn;
+                        sub.bounds = sa.bounds + (k0 - i0);
+                        sub.row0 = b[k0];
+                        ok = ds4port::mmq_set(sub, kn, cnt_mmq, c.x + (size_t) b[k0] * D, D, c.y + (size_t) b[k0] * D, D,
+                                              d.st);
+                    }
+                    mmq_done = ok;
+                    if (mmq_done && ekp) dpct::sync_barrier(ek.e1, d.st);
+                }
                 bool i8_done = false;
                 if (ds4port::expert_i8_on() && sa.lay.fmt == gg::kFmtMXFP4 && sa.x16 != nullptr &&
                     ds4port::i8_ready(d.st, gg::expert_type(sa.lay, 0), gg::expert_type(sa.lay, 2))) {
@@ -4850,7 +4874,8 @@ struct Model::Impl {
                     i8_done = ok;
                     if (i8_done && ekp) dpct::sync_barrier(ek.e1, d.st);
                 }
-                if (i8_done) {
+                if (mmq_done) {
+                } else if (i8_done) {
                 } else if (sa.lay.fmt == gg::kFmtMXFP4) {
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     if (ekp) dpct::sync_barrier(ek.e1, d.st);
