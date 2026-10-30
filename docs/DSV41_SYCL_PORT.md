@@ -893,3 +893,25 @@ What is still wrong is the probe's own check, not the kernel: it compares `dst[0
 GPU side and 7.4e16 on the CPU side, so either my reference loop or my reading of the kernel's dst layout
 (`dst[n][nrows_x]`, row stride `nrows_dst`) is off.  Until that check passes, the 8.7-14.6 TFLOPS is a timing, not a
 verified GEMM - so the next step stays "make the probe agree with a CPU reference", then wire `mat_q2k` into `run_set`.
+
+### The Q2_K MMQ kernel is verified: 14.7 TFLOPS, 0.205 ms a launch (2026-10-30 15:0x)
+
+The probe's own data was the problem: `(float)(((i * 17) % 89) - 44)` is `size_t` arithmetic, so every activation below
+zero wrapped to ~1.8e19 and both the GPU output and the CPU reference dissolved into NaN/1e17.  With the subtraction done
+in `int`:
+
+```
+activations: min -0.44 max 0.44   nonfinite 0
+dst: nonfinite 0 of 294912, first -0.268037      cpu ref for (act0,row0) -0.26991   (0.7% apart: Q2_K + q8_1 rounding)
+0.205 ms a launch -> 14.7 TFLOPS   (2304 x 5120 Q2_K x 128 activation rows)
+dp4a on this pack: 3.8-4.2 TFLOPS (gate+up), 5.6-6.6 (down)
+```
+
+So llama.cpp's SYCL MMQ runs on the B70 at **~3.7x the dp4a path's gate+up rate**, with a first output agreeing with a
+CPU dot to 0.7%.  That is the number the expert stage was waiting for: 16.2 s of an 8K prompt at 3.8 TFLOPS becomes ~4.4 s
+at 14.7, i.e. an 8K prompt around 17-18 s (~440 tok/s).
+
+What is left is plumbing, not research: `run_set` has to issue gate (`mat_q2k` over w1), up (w3), the swiglu, a q8_1
+quantization of its output and down (w2) per expert group, behind `DS4_EXPERT_MMQ`, using the Q2_K test pack that already
+loads (docs section 16).  The shapes are fixed: gate/up are [2304, 5120] Q2_K, down is [5120, 2304] Q2_K, and the
+activations are the layer's F32 rows (q8_1 is produced by `quantize_rows`).

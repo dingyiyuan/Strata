@@ -59,14 +59,21 @@ int main(int argc, char** argv) {
     unsigned s0 = 12345u;
     for (size_t i = 0; i < wf.size(); ++i) { s0 = s0 * 1664525u + 1013904223u; wf[i] = ((float) (s0 >> 8) / 16777216.0f - 0.5f) * 0.2f; }
     const size_t rb = ggml_row_size(GGML_TYPE_Q2_K, K);
-    std::vector<uint8_t> hw(rb * M);
+    std::vector<uint8_t> hw(rb * M + (1u << 20));   // slack: a quantizer that writes past its row shows up as corruption here
     if (ggml_quantize_chunk(GGML_TYPE_Q2_K, wf.data(), hw.data(), 0, M, K, nullptr) != rb * M) {
         std::printf("quantize to Q2_K failed\n");
         return 2;
     }
     // the activations
     std::vector<float> xf((size_t) n * K);
-    for (size_t i = 0; i < xf.size(); ++i) xf[i] = 0.01f * (float) (((i * 17) % 89) - 44);
+    for (size_t i = 0; i < xf.size(); ++i)   // (size_t arithmetic would wrap: subtract as int)
+        xf[i] = 0.01f * (float) ((int) ((i * 17) % 89) - 44);
+    {
+        double mn = 1e30, mx = -1e30;
+        for (float v : xf) { mn = std::min(mn, (double) v); mx = std::max(mx, (double) v); }
+        std::printf("activations as built: min %.4g max %.4g\n", mn, mx);
+        if (mx > 1.0 || mn < -1.0) { std::printf("activation buffer corrupted before any launch\n"); return 2; }
+    }
 
     void* dw = sycl::malloc_device(rb * M, q);
     void* dx = sycl::malloc_device(xf.size() * 4, q);
@@ -109,11 +116,20 @@ int main(int argc, char** argv) {
         double ref = 0, scale = 0;
         for (int64_t k = 0; k < K; ++k) ref += (double) row[(size_t) k] * (double) xf[(size_t) k];
         (void) scale;
+        {
+            double mn = 1e30, mx = -1e30, sum = 0;
+            long nan = 0;
+            for (float v : xf) { if (!std::isfinite(v)) { ++nan; continue; } mn = std::min(mn, (double) v); mx = std::max(mx, (double) v); sum += v; }
+            std::printf("activations: min %.4g max %.4g mean %.4g nonfinite %ld\n", mn, mx, sum / xf.size(), nan);
+        }
         std::vector<float> out((size_t) n * M);
         q.memcpy(out.data(), ddst, out.size() * 4).wait();
-        std::printf("out[0][0] gpu %.6g   cpu %.6g   (rel %.2g)\n", out[0], ref,
-                    ref != 0 ? std::fabs((out[0] - ref) / ref) : 0.0);
-        std::printf("out[1][7] gpu %.6g\n", out[(size_t) 7 * 1 + (size_t) 0 * M + 7]);
+        // (the kernel writes dst[col_dst * nrows_dst + row_dst]: col = activation, row = weight row)
+        double nan = 0;
+        for (float v : out) if (!std::isfinite(v)) ++nan;
+        std::printf("dst: nonfinite %ld of %zu, first %.6g, [1] %.6g, [M] %.6g\n", (long) nan, out.size(), out[0],
+                    out[1], out[(size_t) M]);
+        std::printf("cpu ref for (act0,row0) %.6g\n", ref);
     }
 
     // the timing: reps launches, all rows at once
