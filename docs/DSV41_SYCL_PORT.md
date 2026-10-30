@@ -1022,3 +1022,14 @@ quality regression: the requantized Q2_K experts answer correctly.
 run-to-run spread.  So the 5.7 s of attention is not loop overhead: it is the per-key dot (16 multiply-adds) plus the
 32-lane reduction that upstream #3248 replaces with per-cell scoring, and that rewrite (docs section 17) remains the way to
 the last 2.7 s of the 24.5 s target.
+
+### The matrix-core attention path is off on this port and does not help when forced
+
+`fast_attn_default(env, gfx12 = false, v026)` returns false for the SYCL port (it is a gfx12-only default), so
+`DS4_FAST_ATTN=1` was tried: 8K gives 27 666 ms (288.5 tok/s) against 27 241 ms (293.0) with the default packed-KV kernel -
+no gain, so the chunked prompt's attention here goes through `sparse_attn_packed_kernel` either way, and `DS4_ATTN_SPLIT`
+is documented in the source as no-gain on other hardware too.
+
+With `kAttTile` also ruled out, the 5.7 s of attention is exactly the per-key dot plus its 32-lane reduction, and the only
+way to the last 2.7 s of the target is the per-cell rewrite (section 17): one work-item a key row, computing every head's
+dot against it, so the reduction happens once per (token, head) instead of once per key row.
