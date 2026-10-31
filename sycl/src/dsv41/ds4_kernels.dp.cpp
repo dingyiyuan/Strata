@@ -3447,8 +3447,18 @@ void xfer_put_kernel_wrapper(const Xfer x, unsigned int *flag, unsigned int seq,
         });
 }
 
+// [2e16] bounded, as wait_seq_kernel above and ds4_gguf.dp.cpp's mx_wait_kernel: this was the port's only spin on a
+// host flag with no upper bound, and on Xe a kernel that never retires wedges the whole context (every later Level Zero
+// call then sleeps in cond_wait and the host has no way back: a reboot).  A flag the writer never published now costs one
+// stale read, not a reboot - the caller's checks then see the stale rows and report them.  The same bound as
+// wait_seq_kernel (200,000 iterations, ~4 ms at ds4_nanosleep(100)); a device-side spin cannot read the host's
+// DS4_WAIT_S, so the bound is a constant, overridable at compile time with -DDS4_WAIT_AT_LEAST_SPINS=<n>.
+#ifndef DS4_WAIT_AT_LEAST_SPINS
+#define DS4_WAIT_AT_LEAST_SPINS 200000
+#endif
 __dpct_inline__ void wait_at_least(const unsigned *flag, unsigned seq) {
-    while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+    for (int spins = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spins) {
+        if (spins > DS4_WAIT_AT_LEAST_SPINS) break;
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700
         /*
         DPCT1008:717: __nanosleep function is not defined in SYCL. This is a

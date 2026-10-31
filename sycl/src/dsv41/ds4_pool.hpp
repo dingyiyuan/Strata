@@ -10,10 +10,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -31,6 +34,23 @@ inline void cpu_relax() {
     __builtin_ia32_pause();
 #endif
 }
+
+// ------------------------------------------------------------------ [2e16] bounded waits
+// The port's waits had no upper bound anywhere: when a host flag the CPU should publish was never published, or a device
+// worker's kernel never retired, the host sat in a poll loop or a spin for ever - no output, no way back, and on this
+// card freed only by a reboot.  "the prompt past 65,536 tokens deadlocks" is exactly that: a wedge with no witness.
+// These helpers put a bound on every host-side wait, readable from the environment so the port can be run exactly as
+// before (0: no bound - the old behaviour, kept for a bisect) and so a diagnosis can shorten it to seconds.
+/// DS4_WAIT_S: seconds, the bound for every host-side wait in the port (default 180; 0: no bound).  Three minutes is
+/// far above any healthy wait (a 72,000-token prompt's chunk is seconds, the flow's ring slot already waits 180 s of its
+/// own), so nothing on the normal path is cut; what it stops is the run that would never finish.
+inline long long ds4_env_ms(const char* name, long long def_ms) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == 0) return def_ms;
+    const long long n = std::atoll(v);
+    return n > 0 ? n : 0;
+}
+inline long long ds4_wait_ms() { return ds4_env_ms("DS4_WAIT_S", 180000); }
 
 class Pool {
 public:
@@ -50,15 +70,20 @@ public:
     }
     int size() const { return (int) th_.size() + 1; }
 
-    void run(int n, const std::function<void(int)>& fn) {
+    bool run(int n, const std::function<void(int)>& fn) {
         start(n, fn);
         help();
-        wait();
+        return wait();
     }
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
     void start(int n, const std::function<void(int)>& fn) {
         n_ = n;
+        bad_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            first_err_.clear();
+        }
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
@@ -75,13 +100,67 @@ public:
     void help() {
         if (n_ > 0) work(gen_.load(std::memory_order_acquire));
     }
-    void wait() {
-        if (n_ <= 0) return;
-        while (done_.load(std::memory_order_acquire) < n_) cpu_relax();
+    /// Wait for the batch: true when every job ran, false when a job threw or the batch did not finish inside
+    /// DS4_WAIT_S (first_error() then says which).  A caller that ignores the result keeps the old behaviour, minus the
+    /// spin: the batch is abandoned with a printed reason instead of the caller burning a core for ever.
+    bool wait() {
+        if (n_ <= 0) return bad_.load(std::memory_order_acquire) == 0;
+        const int n = n_;
+        const long long bound_ms = ds4_wait_ms();
+        const auto t0 = std::chrono::steady_clock::now();
+        int spins = 0;
+        while (done_.load(std::memory_order_acquire) < n) {
+            // [2e16] the old body was `while (done_ < n_) cpu_relax();` and nothing else: a job that threw skipped its
+            // done_ increment (see work()) and the caller spun on this line for ever - the 100 % CPU thread of the gdb
+            // snapshot - while every device worker waiting on the batch's output hung with it.  Spin first (the common
+            // batch is microseconds, and the spin is what keeps it cheap), then sleep on the condition variable so a
+            // wedged batch costs a sleeping thread, not a core, and give up at the bound with a named reason.
+            if (++spins < 20000) {
+                cpu_relax();
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(done_mu_);
+            done_cv_.wait_for(lk, std::chrono::milliseconds(20),
+                              [&] { return done_.load(std::memory_order_acquire) >= n; });
+            if (done_.load(std::memory_order_acquire) >= n) break;
+            if (bound_ms <= 0) continue;
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() <= bound_ms)
+                continue;
+            const int left = n - done_.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> g(err_mu_);
+                if (bad_.load(std::memory_order_relaxed) == 0) {
+                    bad_.store(2, std::memory_order_release);
+                    first_err_ = "job(s) " + std::to_string(left) + " of " + std::to_string(n) +
+                                 " never returned (a job's fn did not return: a wedged device or a lost flag) - " +
+                                 "gave up after " + std::to_string(bound_ms) + " ms (DS4_WAIT_S; 0: no bound)";
+                    std::fprintf(stderr, "ds4 pool: %s\n", first_err_.c_str());
+                    std::fflush(stderr);
+                }
+            }
+            break;
+        }
         n_ = 0;
+        return bad_.load(std::memory_order_acquire) == 0;
+    }
+    /// whether the last batch ran whole (false: a job threw or the wait timed out)
+    bool ok() const { return bad_.load(std::memory_order_acquire) == 0; }
+    /// the first error the last batch saw (a thrown job's message, or the wait's timeout), empty when it was clean
+    std::string first_error() const {
+        std::lock_guard<std::mutex> g(err_mu_);
+        return first_err_;
     }
 
 private:
+    /// the first failure of the batch wins (the others are usually its consequence)
+    void note_fail(const std::string& what) {
+        std::lock_guard<std::mutex> g(err_mu_);
+        if (bad_.load(std::memory_order_relaxed) != 0) return;
+        bad_.store(1, std::memory_order_release);
+        first_err_ = what;
+        std::fprintf(stderr, "ds4 pool: a job of the batch failed: %s\n", what.c_str());
+        std::fflush(stderr);
+    }
     void work(uint64_t g) {
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
@@ -89,8 +168,22 @@ private:
             const int n = total_.load(std::memory_order_acquire);
             if ((int) (t & 0xffffffffu) >= n) return;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-            (*fn_)((int) (t & 0xffffffffu));
-            done_.fetch_add(1, std::memory_order_acq_rel);
+            const int idx = (int) (t & 0xffffffffu);
+            // [2e16] a job that throws must still advance done_ and leave its message behind: an escaping exception
+            // used to reach std::terminate in a worker thread (a silent death the caller then waited on for ever).
+            try {
+                (*fn_)(idx);
+            } catch (const std::exception& e) {
+                note_fail("job " + std::to_string(idx) + " threw: " + e.what());
+            } catch (...) {
+                note_fail("job " + std::to_string(idx) + " threw an unknown exception");
+            }
+            {
+                std::lock_guard<std::mutex> lk(done_mu_);
+                // (a late job of an abandoned batch: its increment must not make the next batch look finished)
+                if (gen_.load(std::memory_order_acquire) == g) done_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            done_cv_.notify_all();
         }
     }
     void loop() {
@@ -127,6 +220,12 @@ private:
     std::atomic<bool> quit_{false};
     std::mutex mu_;
     std::condition_variable cv_;
+    // [2e16] the batch's completion and its first failure (see wait() / work())
+    mutable std::mutex err_mu_;
+    std::string first_err_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    std::atomic<int> bad_{0};   // 0: clean, 1: a job threw, 2: the wait timed out
 };
 
 /// File reads on threads of their own, in the order they were pushed, the pusher never waiting: the prompt path's

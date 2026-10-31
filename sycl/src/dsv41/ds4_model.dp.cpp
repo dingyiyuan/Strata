@@ -906,6 +906,19 @@ struct Src {
     unsigned* flag(int slot) const { return slot ? x_flag1 : x_flag; }
 };
 
+// [2e16] what one device's host thread is doing, so a wait that times out can name it: the port used to hang with no
+// output at all, and "the worker is busy" was all a stack dump could say.  Only read when a bound expires (and set once
+// per chunk/layer: three relaxed stores against a layer's milliseconds).
+enum : int {
+    kStIdle = 0,
+    kStJobStart,      // the job was submitted, forward_chunks' lambda has not entered the device loop yet
+    kStStreams,       // run_dev_chunks' entry: waiting for the device's compute / copy streams (s->wait / c.cs->wait)
+    kStChunkLayer,    // a chunk through the layers, chunk-major (the plain path)
+    kStLayerChunk,    // a layer over every chunk, layer-major (the flow's path)
+    kStSplit,         // the flow's pump (flow_pump: the ring slot waits)
+    kStEndWait,       // the run's end: d.st->wait() on the head device
+};
+
 // a host thread that enqueues one device's work (threads mode)
 struct Worker {
     std::thread th;
@@ -913,6 +926,26 @@ struct Worker {
     std::condition_variable cv;
     std::function<void()> job;
     bool busy = false, quit = false;
+    // [2e16] the stage (see kSt*) for a bounded wait's error string
+    std::atomic<int> st{kStIdle};
+    std::atomic<int> st_k{-1}, st_il{-1};
+    void set_stage(int s, int k = -1, int il = -1) {
+        st_k.store(k, std::memory_order_relaxed);
+        st_il.store(il, std::memory_order_relaxed);
+        st.store(s, std::memory_order_release);
+    }
+    std::string stage_str() const {
+        static const char* nm[] = {"idle", "the job submitted (not in the device loop yet)",
+                                   "the device's streams (s->wait / c.cs->wait)", "a chunk through the layers",
+                                   "a layer over every chunk (layer-major)", "the flow's pump (flow_pump)",
+                                   "the run's end (d.st->wait)"};
+        const int s = st.load(std::memory_order_acquire);
+        std::string r = s >= 0 && s < (int) (sizeof nm / sizeof nm[0]) ? nm[s] : "an unknown stage";
+        if (s == kStChunkLayer || s == kStLayerChunk)
+            r += ", chunk " + std::to_string(st_k.load(std::memory_order_relaxed)) + ", layer " +
+                 std::to_string(st_il.load(std::memory_order_relaxed));
+        return r;
+    }
     void start() {
         th = std::thread([this] {
             for (;;) {
@@ -4222,7 +4255,9 @@ struct Model::Impl {
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 std::atomic<bool> bad{false};
                 const double t_st = now_ms();
-                c.readers->run(bt.n, [&](int i) {
+                // [2e16] bounded: a reader job that throws used to skip done_'s increment for ever (the caller spun
+                // here for ever).  Its first error now ends the prompt run instead.
+                const bool readers_ok = c.readers->run(bt.n, [&](int i) {
                     const int e = l0.host_list[(size_t) (bt.j0 + i)];
                     if (l0.lay.fmt == gg::kFmtMXFP4 ? !read_mx(l0, e, sb + (size_t) i * c.stage_stride)
                                                     : !pk.read_at(l0.region_file[(size_t) e], l0.region_off[(size_t) e],
@@ -4231,8 +4266,9 @@ struct Model::Impl {
                         bad.store(true);
                 });
                 c.dbg_stage_ms += now_ms() - t_st;
-                if (bad.load()) {
-                    err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
+                if (bad.load() || !readers_ok) {
+                    err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed" +
+                          (readers_ok ? std::string() : ": the reader pool: " + c.readers->first_error());
                     return false;
                 }
             }
@@ -7532,10 +7568,14 @@ struct Model::Impl {
     static int ent_cap(const Layer& l) {
         return l.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(l.lay) ? kEntMax : kc::kExl3CpuMaxN;
     }
-    void run_nodes(int n, const std::function<void(int)>* f) {
+    /// false: a job of the batch threw or did not finish inside DS4_WAIT_S (the pool prints which; the caller's rows are
+    /// then not trustworthy).  Run as before, minus the unbounded spin.
+    bool run_nodes(int n, const std::function<void(int)>* f) {
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
         pools[0]->help();
-        for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
+        bool ok = true;
+        for (int X = 0; X < NH; ++X) ok = pools[(size_t) X]->wait() && ok;   // [2e16] bounded
+        return ok;
     }
 
     // a GGUF's MXFP4 experts on the CPU lane, read from the file's mapping or their copy in RAM (mx_part_ptr): each
@@ -10222,6 +10262,7 @@ struct Model::Impl {
     bool run_dev_layers(int di, const Run &run, std::string &err) try {
         Dev& d = devs[(size_t) di];
         Chunk& c = *chunks[(size_t) di];
+        stage_set(di, kStStreams);
         /*
         DPCT1093:470: The "d.id" device may be not the one intended for use.
         Adjust the selected device if needed.
@@ -10253,6 +10294,7 @@ struct Model::Impl {
             const bool last_l = li + 1 == c.fl_layers.size();
             for (int k = 0; k < nk; ++k) {
                 if (!run.runs(k, il)) continue;   // (a skipped early chunk: nothing after the yoco layer)
+                stage_set(di, kStLayerChunk, k, il);
                 if (halt_now()) return halt_end(di, err);   // (a Stop: one GPU, this one)
                 const int64_t p0 = run.p0[(size_t) k];
                 const int T = run.T[(size_t) k], slot = k % 2;
@@ -10400,8 +10442,42 @@ struct Model::Impl {
                 << ", line:" << __LINE__ << std::endl;
       std::exit(1);
     }
+    // [2e16] name the stage this device's thread is in (read only when a bounded wait expires: see forward_chunks)
+    void stage_set(int di, int s, int k = -1, int il = -1) {
+        if (di >= 0 && (size_t) di < workers.size() && workers[(size_t) di] != nullptr) workers[(size_t) di]->set_stage(s, k, il);
+    }
+    // [2e16] a queue wait with a deadline.  queue::wait() has none, so a stream whose kernel never retires would hang
+    // this thread silently (W2 in the hunt report: the last unbounded wait on the prompt path's caller side).  It runs on
+    // a thread of its own; on the deadline the caller gets the error instead of a zombie, and the orphan thread stays in
+    // the driver until the process ends - the only alternative is the silent hang this exists to remove.
+    bool wait_bounded(dpct::queue_ptr q, const std::string &what, std::string &err) {
+        const long long ms = ds4_wait_ms();
+        auto fut = std::async(std::launch::async, [q] {
+            /*
+            DPCT1093:200: The "q" device may be not the one intended for use. Adjust the selected device if
+            needed.
+            */
+            DPCT_CHECK_ERROR(q->wait());
+        });
+        if (ms <= 0) {
+            fut.get();
+            return true;
+        }
+        if (fut.wait_for(std::chrono::milliseconds(ms)) != std::future_status::ready) {
+            err = what + " did not finish in " + std::to_string(ms) + " ms (DS4_WAIT_S; 0: no bound)";
+            return false;
+        }
+        try {
+            fut.get();
+        } catch (const sycl::exception &e) {
+            err = what + " failed: " + std::string(e.what());
+            return false;
+        }
+        return true;
+    }
     bool run_dev_chunks(int di, const Run &run, std::string &err) try {
         Dev& d = devs[(size_t) di];
+        stage_set(di, kStStreams);
         Chunk& c = *chunks[(size_t) di];
         /*
         DPCT1093:478: The "d.id" device may be not the one intended for use.
@@ -10483,6 +10559,7 @@ struct Model::Impl {
         std::future<void> eg_next;
         if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
         for (int k = 0; k < nk; ++k) {
+            stage_set(di, kStChunkLayer, k);
             if (!chunk_go(k)) return halt_end(di, err);   // (a Stop: the chunks every device reaches are done)
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2;
@@ -10508,6 +10585,7 @@ struct Model::Impl {
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
+                stage_set(di, kStChunkLayer, k, il);
                 if (!started) {   // the chunk's input: its embedding rows, or the previous group's hand-off
                     started = true;
                     if (il == 0) {
@@ -11111,7 +11189,10 @@ struct Model::Impl {
         const int a = yl > 0 && n - keep >= kYocoMin ? n - keep : 0;
         const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
         if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "forward_chunks n %d nc %d per %d\n", n, nc, per);
-        Run run;
+        // [2e16] the workers hold this run (and errs) by reference for as long as they run.  A bounded wait may
+        // return while a wedged worker still holds it, so both live on the heap: the closure keeps them alive.
+        auto run_keep = std::make_shared<Run>();
+        Run& run = *run_keep;
         for (int x = 0; x < n; x += per) {
             run.p0.push_back(pos + x);
             run.T.push_back(std::min(per, n - x));
@@ -11166,7 +11247,8 @@ struct Model::Impl {
                 if (on) p->lm_end();
             }
         } lm_end_{this, lm};
-        std::vector<std::string> errs(devs.size());
+        auto errs_keep = std::make_shared<std::vector<std::string>>(devs.size());
+        std::vector<std::string>& errs = *errs_keep;   // [2e16] (see run_keep)
         halted = false;
         halt.store(false);
         {
@@ -11175,11 +11257,26 @@ struct Model::Impl {
             halt_seen = -1;
         }
         bool halting = false;
-        for (size_t di = 0; di < devs.size(); ++di)
-            workers[di]->submit([this, di, &run, &errs] {
+        for (size_t di = 0; di < devs.size(); ++di) {
+            stage_set((int) di, kStJobStart);
+            workers[di]->submit([this, di, run_keep, errs_keep] {
+                stage_set((int) di, kStStreams);
                 std::string e;
-                if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev_chunks((int) di, *run_keep, e))
+                    (*errs_keep)[di] = e.empty() ? "a device's thread failed" : e;
             });
+        }
+        // [2e16] a bounded wait: a device worker that never returns used to spin here for ever with no output (only the
+        // flow's ring slot was bounded).  DS4_CHUNK_WAIT_MS (or DS4_WAIT_S: seconds) bounds it; 0 restores the old
+        // behaviour.  On the deadline the run ends with an error that names the worker and the stage it is in, instead
+        // of a zombie that only a reboot frees.  180 s is far above a healthy chunk (seconds) and the flow's own slot
+        // bound, so nothing on the normal path is cut.
+        static const long long wait_ms = [] {
+            const long long ms = ds4_env_ms("DS4_CHUNK_WAIT_MS", ds4_wait_ms());
+            std::fprintf(stderr, "ds4: a prompt run's device workers are waited for at most %lld ms (DS4_CHUNK_WAIT_MS / DS4_WAIT_S; 0: no bound)\n", ms);
+            return ms;
+        }();
+        const auto t_wait0 = std::chrono::steady_clock::now();
         size_t reported = 0;
         for (;;) {
             bool all = true;
@@ -11205,6 +11302,25 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
+            if (wait_ms > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t_wait0).count() > wait_ms) {
+                std::string who;
+                for (size_t di = 0; di < workers.size(); ++di)
+                    if (!workers[di]->idle())
+                        who += " " + std::to_string(di) + " (" + workers[di]->stage_str() + ")";
+                err = "the prompt run's device worker(s)" + who + " did not return in " + std::to_string(wait_ms) +
+                      " ms (chunks " + std::to_string(run.T.size()) + ", the last chunk reported " +
+                      std::to_string(reported) + "; DS4_WAIT_S=0 removes the bound)";
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                std::fflush(stderr);
+                {   // (every other device ends the run early; the wedged one is named above)
+                    halting = true;
+                    std::lock_guard<std::mutex> lk(halt_mu);
+                    halt_k = halt_seen + 1;
+                    halt.store(true, std::memory_order_release);
+                }
+                return false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
@@ -11228,8 +11344,11 @@ struct Model::Impl {
         Adjust the selected device if needed.
         */
         dpct::select_device(d.id);
+        stage_set(head_dev, kStEndWait);
         const double th = now_ms();
-        CK(DPCT_CHECK_ERROR(d.st->wait()));
+        // [2e16] bounded (W2): queue::wait() has no deadline, and a compute stream whose kernel never retires used to
+        // hang this thread - the prompt run's caller - with the worker loop above already quiet and nothing printed.
+        if (!wait_bounded(d.st, "the head device's compute stream (d.st->wait after the prompt run)", err)) return false;
         st.head_ms += now_ms() - th;
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
