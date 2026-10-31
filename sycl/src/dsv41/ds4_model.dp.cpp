@@ -11202,22 +11202,10 @@ struct Model::Impl {
         // view of its buffers), the chunks after it through every layer - each layer's experts read as without the
         // skip.  One GPU (DS4_YOCO=1; 0: off); not with every row's logits (tests)
         const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
-        // [65600] The skip splits a run into "the chunks before the cut" and "the cut's chunk", and it needs the cut
-        // to be one of them: at nc = 2 that is chunk 0 and chunk 1, and it works (64,000 rows: 2 x 32,000, 355.87
-        // tok/s).  At nc >= 3 the split adds a *middle* chunk - neither the first (p0 = 0) nor the cut's - and on the
-        // B70 the device never retires that chunk's layers: 65,600 rows (per 21,867) stands in layer_chunk's
-        // per-layer `s->wait()` (ds4_model.dp.cpp:10009) at chunk 1, layer 0, p0 = 21,867 for as long as it is given
-        // (measured 2026-10-31 under DS4_LAUNCH_LOG: the launches it had queued there are the same ones chunk 0 ran
-        // fine, and no 16-bit, grid or buffer-size quantity crosses anything between 64,000 and 65,600 rows).  The
-        // skip is an optimisation only - with it off every row keeps its own layers and the sums are the same up to
-        // the experts' order - so drop it where it would split the run that way.  DS4_YOCO=1 (or 2) forces it back
-        // for the A/B.
-        const bool yoco_forced = [] {
-            const char* v = std::getenv("DS4_YOCO");
-            if (v == nullptr) v = std::getenv("STRATA_DS4_PROMPT_SKIP");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        const int yl = logits_rows > kWin || (nc > 2 && !yoco_forced) ? -1 : yoco_layer();
+        // [65600] REVERTED (measured): forcing the skip off where nc > 2 bought nothing.  65,600 rows with the skip
+        // already off (DS4_YOCO=0, every one of the 40 layers) stands in the same wait at the same chunk and layer, so
+        // the "middle chunk" is not what the skip breaks - the nc = 3 shape is.  The skip keeps its own logic (0: off).
+        const int yl = logits_rows > kWin ? -1 : yoco_layer();
         // (DS4_YOCO_KEEP=<rows>: fewer - DeepSeek's own serving replays the last 128 tokens through those layers
         //  (DeepInfer's "SWA bounded replay"), which shifts the answers a little; at least one window)
         static const int keep_env = std::getenv("DS4_YOCO_KEEP") ? std::atoi(std::getenv("DS4_YOCO_KEEP")) : 0;
