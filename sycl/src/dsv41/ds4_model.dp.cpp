@@ -8685,6 +8685,78 @@ struct Model::Impl {
         pf_cv.notify_one();
     }
 
+    // ---------------------------------------------------------------- [port] DS4_DECODE_GPU: the decode token's experts
+    // on the device.  The baseline decode (this pack, a 16-token decode) reads every routed expert on the CPU lane:
+    // 274.5 ms a token of the device waiting for it, 3.33 tok/s.  The experts are in VRAM already as a ring (the prompt
+    // path's), unused while a window of one runs, so a token's six can be staged into it and the engine's own token
+    // expert kernels (iq::gate_up / iq::down through gg::moe_gate_up / moe_down: m = 1, the prompt path's arithmetic)
+    // can read them from there.  Off by default: DS4_DECODE_GPU unset or 0 keeps the baseline exactly.
+    bool decode_gpu() const {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_DECODE_GPU");
+            return e != nullptr && e[0] != 0 && e[0] != '0';
+        }();
+        return on;
+    }
+    // (a window of one, one device, a GGUF layer whose blob fits a ring slot and a pinned staging slot)
+    bool decode_gpu_layer(const Layer& l) const {
+        if (!decode_gpu() || devs.size() != 1 || l.mtp || l.nm != 1 || l.cpu_only || l.lay.fmt != gg::kFmtMXFP4) return false;
+        if (store) return false;   // (the RAM store's own zero-copy stage: not mixed with this)
+        const Chunk* c = chunks.empty() ? nullptr : chunks[0].get();
+        return c != nullptr && c->ring != nullptr && c->stage != nullptr && l.k_exp <= c->ring_n &&
+               l.blob > 0 && c->ring_stride >= l.blob && c->stage_stride >= l.blob;
+    }
+    // the service thread's half: the token's experts read into the pinned staging slots (the CPU read the baseline did,
+    // minus its arithmetic), in the ring's blob layout - matrix r at the layer's trellis offset.  The layer's host side
+    // then DMAs each slot into the ring and points the plan's rows at the copies.  Returns how many it staged (0: the
+    // CPU lane computes them, as before).
+    int decode_gpu_stage(const Layer& l, const Req& r) {
+        const int k = l.k_exp;
+        if (r.T != 1 || !decode_gpu_layer(l) || disk_skip_w > 0.0f) return 0;
+        for (int i = 0; i < k; ++i) {
+            const int e = r.ids[0][i];
+            if (e < 0 || e >= l.n_exp) return 0;
+            if (!l.zc.empty() && l.zc[(size_t) e]) return 0;
+        }
+        Chunk& c = *chunks[0];
+        std::vector<std::pair<const void*, size_t>> want;
+        want.reserve((size_t) k * 3);
+        for (int i = 0; i < k; ++i)
+            for (int q = 0; q < 3; ++q) want.push_back({mx_mat(l, r.ids[0][i], q), mx_part_bytes(l, q)});
+        os::prefetch(want);
+        for (int i = 0; i < k; ++i) {   // (the blob as the device lays it: gate, up, down at the layer's trellis offsets)
+            uint8_t* dst = c.stage + (size_t) i * c.stage_stride;
+            for (int q = 0; q < 3; ++q) std::memcpy(dst + l.lay.trellis[q], mx_mat(l, r.ids[0][i], q), mx_part_bytes(l, q));
+        }
+        return k;
+    }
+    // the layer's half, before its expert kernels: wait for the answer on the host (the device's own wait_seq would
+    // leave the staged copies queued behind the wait, and they can only come from here), then copy each staging slot to
+    // the ring and the ring's addresses into the plan.  staged: how many were staged (else the CPU lane's part is used)
+    bool decode_gpu_submit(Dev& d, const Layer& l, Chunk& c, int slot, unsigned sq, int& staged, std::string& err) {
+        staged = 0;
+        const unsigned* p = (const unsigned*) &resps[(size_t) slot].seq;
+        const double t0 = now_ms();
+        for (long spins = 0; *(volatile const unsigned*) p != sq; ++spins) {
+            if ((spins & 4095) == 0 && now_ms() - t0 > 60000.0) {
+                err = "layer " + std::to_string(l.il) + ": the decode's service thread did not answer";
+                return false;
+            }
+            cpu_relax();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        staged = resps[(size_t) slot].pad[0];
+        if (staged != l.k_exp) return true;   // (not staged: the answer carries the CPU lane's part)
+        unsigned long long addr[kWin * kPicks];
+        for (int i = 0; i < l.k_exp; ++i) {
+            uint8_t* rs = c.ring + (size_t) i * c.ring_stride;
+            CK(DPCT_CHECK_ERROR(d.st->memcpy(rs, c.stage + (size_t) i * c.stage_stride, l.blob)));
+            addr[i] = (unsigned long long) rs;
+        }
+        CK(DPCT_CHECK_ERROR(d.st->memcpy(d.plan_ptr, addr, (size_t) l.k_exp * 8)));
+        return true;
+    }
+
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
     // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
     void serve_lane() {
@@ -8708,6 +8780,7 @@ struct Model::Impl {
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0;
+            rp.pad[0] = 0;   // [port] DS4_DECODE_GPU: experts staged for the device's plan (0: the CPU lane's part)
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
@@ -8796,6 +8869,9 @@ struct Model::Impl {
                     }
                 }
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
+                // [port] DS4_DECODE_GPU: the token's experts read into the pinned staging slots for the device's plan
+                // instead of computed here (the layer's host side DMAs them in and patches the plan's rows)
+                rp.pad[0] = decode_gpu_stage(l, r);
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
@@ -8828,7 +8904,7 @@ struct Model::Impl {
                         }
                     po = ord;
                 }
-                if (!ents.empty()) {
+                if (!ents.empty() && rp.pad[0] == 0) {   // (staged: the device computes them - no CPU arithmetic)
                     const double tc = now_ms();
                     cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     const int D = g.dim;
@@ -12361,7 +12437,16 @@ struct Model::Impl {
                 ma.n_ff = FF;
                 ma.limit = g.lim;
                 const bool mx = lay.fmt == gg::kFmtMXFP4;
-                if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
+                // [port] DS4_DECODE_GPU: the token's experts in the ring - the host waits for the staged copies, DMAs
+                // them into the ring and points the plan at them, then the same kernels read them from VRAM (no wait in
+                // the queue, no CPU arithmetic: the service thread only read the experts into the staging slots)
+                int staged = 0;
+                const bool dgpu = lead && decode_gpu_layer(l);
+                if (dgpu) {
+                    Chunk& c = *chunks[(size_t) l.dev];
+                    if (!decode_gpu_submit(d, l, c, slot, sq, staged, err)) return false;
+                }
+                if (zc_stage_buf != nullptr && l.zc_tab != nullptr && staged == 0)   // (the store's experts copied to VRAM at the PCIe rate first)
                     zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
                 // DS4_TLOG2: the expert stage's three host spans (gate/up issue, the CPU-lane wait, down issue)
                 static const bool tlog2 = ds4_dbg("DS4_TLOG2");
@@ -12380,7 +12465,7 @@ struct Model::Impl {
                 else x3::moe_gate_up(ma, d.x, d.xg, s);
                 const double m1 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 3);
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
+                if (lead && staged == 0) wait_seq(&resps[slot].seq, sq, s);   // (staged: the host already waited)
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
