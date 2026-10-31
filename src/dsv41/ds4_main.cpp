@@ -18,6 +18,12 @@
 // `pin=N` on a GEN marks the first N prompt tokens as a start other requests share (a system prompt and its tools): the
 // read stops there for a checkpoint, so a request behind the same start - another agent - goes back to it instead of
 // reading it again (also without slots).  STRATA_DS4_REUSE=0 turns every reuse off (each request reads its whole prompt).
+// `SAVE <path>` / `RESTORE <path>`, between requests, are disk sessions (llama-server's POST /slots/0?action=save|
+// restore): the conversation the model holds to one file, and back - exactly the bytes Model::slot_save takes, written
+// as the file's own header (no .meta beside it), answered by `SAVED <tokens> <bytes> <ms>` / `RESTORED <tokens> <bytes>
+// <ms>`, refused or failed by `SERR <invalid|storage|memory|io> <0|1> <reason>`.  It needs no slots (not even
+// STRATA_DS4_SLOT_KEEP) and crosses runs; a file is not portable between engine versions or models (its header's
+// identity says whose conversation it is).
 #if defined(__APPLE__)
 #include <execinfo.h>
 #include <csignal>
@@ -58,6 +64,12 @@ namespace {
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// A disk session (SAVE / RESTORE): exactly the bytes Model::slot_save takes, so the file starts with the slot's magic
+// (ds4_model's kSlotMagic, "DS4SLOT1" little endian), the model's identity and the tokens - what a folder slot keeps
+// in its .meta is this file's header, so one session is one file with nothing beside it.
+constexpr uint64_t kSessionMagic = 0x31544f4c53345344ull;   // "DS4SLOT1" (little endian)
+constexpr size_t kSessionBlock = 16u << 20;                  // the bytes one SESSION progress line covers
 
 // the bytes this process had the storage read for it (Linux's /proc/self/io, macOS's rusage; -1 where there is none): the
 // Monitor's disk reads a token, the experts read in place from the model's files included
@@ -390,7 +402,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
-    std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
+    std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; "
+                         "SAVE <path>; RESTORE <path>; STOP, QUIT\n");
     Lines in;
     in.start();
     std::string line;
@@ -715,9 +728,213 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     }
     while (in.next(line)) {
         if (line == "QUIT") break;
+        // DISK SESSIONS: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line, UTF-8).
+        // The file is one slot exactly as Model::slot_save takes it: the header (kSessionMagic, this engine's identity,
+        // the tokens), every window ring (the DSpark blocks' included), the compressors' partial groups, each KV
+        // source's compressed KV and index keys up to the position, and the checkpoints it can be taken back at - the
+        // bytes a folder slot's .bin holds, with the .meta's identity and tokens in the header instead, so one session
+        // is one file.  Answers: `SAVED <tokens> <bytes> <ms>` / `RESTORED <tokens> <bytes> <ms>`; `SERR <invalid|
+        // storage|memory|io> <0|1> <reason>` for a refusal or a failure that leaves the engine in step (a restore that
+        // fails after the device state was touched resets the model - never decode from half of another conversation);
+        // `SESSION <done> <total>` after every 16 MiB moved and `SWAIT <phase> <s>` before a step that blocks in one
+        // call, so a 1.2 GB file (a 63k-token conversation) is not what a silence watchdog ends.  A conversation that
+        // holds pictures is not a session: slot_save refuses it, exactly as it refuses a picture slot.
+        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+            const bool save = line[0] == 'S';
+            const std::string path = line.substr(save ? 5 : 8);
+            const double t0 = now_ms();
+            // one protocol line per answer: a reason is flattened (the server reads a line, not a paragraph)
+            const auto serr = [&](const char* kind, const std::string& why) {
+                std::string one = why;
+                for (char& c : one)
+                    if (c == '\n' || c == '\r') c = ' ';
+                std::fprintf(stderr, "ds4 serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(),
+                             one.c_str());
+                std::printf("SERR %s 0 %s\n", kind, one.c_str());
+                std::fflush(stdout);
+            };
+            const auto progress = [&](uint64_t done, uint64_t total) {   // (a heartbeat: the server counts it)
+                std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                std::fflush(stdout);
+            };
+            // a step that blocks in one call: its explicit allowance, announced before it starts (64 MiB a second, a
+            // minute in hand; the server's bound is the same 3600 s)
+            const auto blocking = [&](const char* phase, uint64_t bytes) {
+                std::printf("SWAIT %s %lld\n", phase,
+                            (long long) std::min<long long>(3600, 60 + (long long) (bytes >> 26)));
+                std::fflush(stdout);
+            };
+            const auto read_all = [&](const std::string& from, std::vector<uint8_t>& out, std::string& why,
+                                      bool& io) -> bool {
+                io = false;
+                std::ifstream f(from, std::ios::binary);
+                if (!f) {
+                    why = "cannot open " + from;
+                    io = true;   // (the server checked it exists: this is a permission or a folder)
+                    return false;
+                }
+                f.seekg(0, std::ios::end);
+                const std::streamoff end = f.tellg();
+                f.seekg(0, std::ios::beg);
+                if (end <= 0) {
+                    why = from + " is empty";
+                    return false;
+                }
+                out.resize((size_t) end);
+                uint64_t done = 0;
+                while (done < (uint64_t) end) {
+                    const size_t want = (size_t) std::min<uint64_t>((uint64_t) end - done, kSessionBlock);
+                    f.read((char*) out.data() + done, (std::streamsize) want);
+                    if ((size_t) f.gcount() != want) {
+                        why = "reading " + from + " stopped after " + std::to_string(done) + " bytes";
+                        io = true;
+                        return false;
+                    }
+                    done += want;
+                    progress(done, (uint64_t) end);
+                }
+                return true;
+            };
+            if (path.empty()) {
+                serr("invalid", "missing path");
+                continue;
+            }
+            if (save) {
+                blocking("capture", 0);   // (slot_save reads the device's state: one blocking call)
+                std::vector<uint8_t> buf;
+                std::string e;
+                uint64_t bytes = 0;
+                try {
+                    bytes = m.slot_save(buf, e);
+                } catch (const std::bad_alloc&) {
+                    serr("memory", "not enough RAM to take the conversation");
+                    continue;
+                }
+                const std::vector<int32_t>& toks_now = m.tokens();
+                size_t toks = toks_now.size();
+                if (bytes == 0) {
+                    // the state is already set aside (nothing changed it since): its bytes are the slot's, and the
+                    // answer the same - a SAVE has to leave the file even when the engine had a copy in hand
+                    size_t k = SIZE_MAX;
+                    if (e == "it is already set aside")
+                        for (size_t i = 0; i < slots.size(); ++i)
+                            if (slots[i].tokens.size() == toks &&
+                                std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), toks_now.begin())) {
+                                k = i;
+                                break;
+                            }
+                    if (k == SIZE_MAX) {
+                        serr("invalid", e.empty() ? "the conversation could not be taken" : e);
+                        continue;
+                    }
+                    std::string why;
+                    bool io = false;
+                    if (slots[k].data) buf = *slots[k].data;
+                    else if (!read_all(slots[k].path, buf, why, io)) {
+                        serr(io ? "io" : "invalid", why);
+                        continue;
+                    }
+                    bytes = buf.size();
+                    toks = slots[k].tokens.size();
+                }
+                // the file's own room: it must not fill the folder it lands in
+                std::error_code ec;
+                const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+                const auto space =
+                    std::filesystem::space(parent.empty() ? std::filesystem::path(".") : parent, ec);
+                if (!ec && space.available < bytes + (1ull << 30)) {
+                    char msg[320];
+                    std::snprintf(msg, sizeof msg, "not enough free space for %llu MiB in %s (%llu MiB available)",
+                                  (unsigned long long) (bytes >> 20),
+                                  parent.empty() ? "." : parent.string().c_str(),
+                                  (unsigned long long) (space.available >> 20));
+                    serr("storage", msg);
+                    continue;
+                }
+                const std::string tmp = path + ".tmp";
+                bool ok = true;
+                {
+                    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                    ok = (bool) f;
+                    uint64_t done = 0;
+                    while (ok && done < bytes) {
+                        const size_t want = (size_t) std::min<uint64_t>(bytes - done, kSessionBlock);
+                        f.write((const char*) buf.data() + done, (std::streamsize) want);
+                        ok = (bool) f;
+                        done += want;
+                        if (ok) progress(done, bytes);
+                    }
+                    if (ok) {
+                        f.flush();
+                        ok = (bool) f;
+                    }
+                }
+                if (!ok) {
+                    std::filesystem::remove(tmp, ec);
+                    serr("storage", "writing " + tmp + " failed (the disk may be full)");
+                    continue;
+                }
+                blocking("flush", 0);
+                std::filesystem::rename(tmp, path, ec);
+                if (ec) {
+                    std::filesystem::remove(tmp, ec);
+                    serr("io", "renaming " + tmp + " to " + path + " failed");
+                    continue;
+                }
+                std::fprintf(stderr, "ds4 serve: session saved %zu tokens, %llu bytes to %s in %.1f ms\n", toks,
+                             (unsigned long long) bytes, path.c_str(), now_ms() - t0);
+                std::printf("SAVED %zu %llu %.1f\n", toks, (unsigned long long) bytes, now_ms() - t0);
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<uint8_t> data;
+            try {
+                std::string why;
+                bool io = false;
+                if (!read_all(path, data, why, io)) {
+                    serr(io ? "io" : "invalid", why);
+                    continue;
+                }
+            } catch (const std::bad_alloc&) {
+                serr("memory", "not enough RAM to read " + path);
+                continue;
+            }
+            // the header's fields (the same slot_load checks): the magic, the identity's length, the tokens - so a file
+            // that is not a session, or one this engine cannot hold, is refused before anything goes to the device
+            const size_t size = data.size();
+            uint64_t magic = 0, il = 0, ntok = 0;
+            if (size >= 16) {
+                std::memcpy(&magic, data.data(), 8);
+                std::memcpy(&il, data.data() + 8, 8);
+            }
+            if (size < 16 || magic != kSessionMagic || il == 0 || il > (1u << 20) || size < 16 + il + 8) {
+                serr("invalid", path + " is not a saved session");
+                continue;
+            }
+            std::memcpy(&ntok, data.data() + 16 + il, 8);
+            if (ntok == 0 || ntok > (uint64_t) std::max<int64_t>(m.max_context(), 0) ||
+                size < 16 + il + 8 + (size_t) ntok * 4) {
+                serr("invalid", "the session's " + std::to_string(ntok) + " tokens are not this engine's (" +
+                                    std::to_string(m.max_context()) + " of context)");
+                continue;
+            }
+            blocking("transfer", size);   // host -> device, one blocking call
+            std::string e;
+            if (!m.slot_load(data.data(), data.size(), (int64_t) ntok, e)) {
+                serr("invalid", e.empty() ? "the session did not load" : e);
+                continue;
+            }
+            held.clear();   // (a session is text only: the model's state is the file's, no pictures in it)
+            std::fprintf(stderr, "ds4 serve: session restored %zu tokens, %llu bytes from %s in %.1f ms\n",
+                         m.tokens().size(), (unsigned long long) size, path.c_str(), now_ms() - t0);
+            std::printf("RESTORED %zu %llu %.1f\n", m.tokens().size(), (unsigned long long) size, now_ms() - t0);
+            std::fflush(stdout);
+            continue;
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
+            std::printf("ERR unsupported command '%s' (GEN, GENI, SAVE, RESTORE, STOP and QUIT)\n",
+                        line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }

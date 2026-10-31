@@ -1215,6 +1215,18 @@ pinned(38.9) → 约 60–70 ms/token ≈ **14–15 tok/s**；63 GB/s 理想值 
 现在 KV 是 host-paged、VRAM 里只放窗口），能落盘的只有"会话快照"。
 → 想跨重启复用长 prompt，需要把上游的 SAVE/RESTORE 移植进来（工作量：一个命令 + slot 序列化）。
 
+**①-b 已实现（2026-10-31 08:45）：`SAVE <path>` / `RESTORE <path>`。**
+端口跑的是 `strata-dsv41`，它的 serve 循环是 `src/dsv41/ds4_main.cpp`（host 文件，SYCL 构建经
+`strata_resolve` 直接编这一份，CUDA 构建也是它）。DS4 引擎的会话序列化本来就在
+`Model::slot_save` / `slot_load` 里（`STRATA_DS4_SLOT_KEEP` 的 slot 目录用的就是它：header
+`"DS4SLOT1"` + 引擎 identity + tokens + 每层 window ring / compressor partial group / 每个 KV source 的
+compressed KV 与 index keys / checkpoints），所以**没有新格式**：一个会话文件就是 slot 的 `.bin`
+（`.meta` 里的 identity 和 tokens 已经在 header 里），单文件、无 sidecar。命令在 `ds4_main.cpp` 的 serve
+循环里（`SAVE ` / `RESTORE ` 前缀，路径取到行尾），回复 `SAVED <tokens> <bytes> <ms>` /
+`RESTORED <tokens> <bytes> <ms>` / `SERR <invalid|storage|memory|io> <0|1> <reason>`，每 16 MiB 发
+`SESSION <done> <total>`、单次阻塞步骤前发 `SWAIT <phase> <s>`。详见
+`.tmp/save-restore-notes.md`（在 llm-for-glm-flash 工作区）。
+
 **② 上下文墙在 ~65,536 token（2^16），不是 VRAM。**
 实测（chunk-major，全部单卡）：
 | prompt | chunk | chunk 数 | 结果 |
