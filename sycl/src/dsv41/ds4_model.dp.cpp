@@ -10001,12 +10001,34 @@ struct Model::Impl {
         // ring slots free, not only once the bounds are back (Project Maya #360; DS4_FLOW_PUMP_WAIT=0: wait as before)
         static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
-        if (c.flow && pump_wait)
+        if (c.flow && pump_wait) {
+            // [2e16] bounded, and named: this pump spins while the queue has nothing in flight, and a device that
+            // stopped retiring what it was given used to leave it spinning a core here for ever (65,600 rows,
+            // 2026-10-31: the whole run measured 222 s of CPU in a 194 s wall).  DS4_CHUNK_WAIT_MS / DS4_WAIT_S.
+            const long long pump_ms = ds4_env_ms("DS4_CHUNK_WAIT_MS", ds4_wait_ms());
+            const auto pump_t0 = std::chrono::steady_clock::now();
             while (DPCT_CHECK_ERROR((s->ext_oneapi_empty())) == 1) {
                 if (!flow_pump(c, err)) return false;
                 std::this_thread::yield();
+                if (pump_ms > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - pump_t0).count() > pump_ms) {
+                    err = std::string("the expert flow made no progress for ") + std::to_string(pump_ms) +
+                          " ms (chunk " + std::to_string(wp.k) + ", layer " + std::to_string(L0.il) + ", p0 " +
+                          std::to_string(p0) + ", T " + std::to_string(T) + "; DS4_WAIT_S=0 removes the bound)";
+                    return false;
+                }
             }
-        CK(DPCT_CHECK_ERROR(s->wait()));
+        }
+        // [2e16] bounded: the ring slot, the head stream and the run's workers all had a deadline, but this - the one
+        // wait every layer of every chunk passes through - had none.  A device worker that is inside it when the
+        // device stops is the difference between "a named failure" and a zombie holding the card until it is killed
+        // (and the engine resets that follow the kill).  It names the chunk, the layer and its rows, so the launch
+        // log's last line before the timeout is the kernel to look at.
+        if (!wait_bounded(s, "chunk " + std::to_string(wp.k) + ", layer " + std::to_string(L0.il) + " (p0 " +
+                                 std::to_string(p0) + ", T " + std::to_string(T) +
+                                 "): the device did not finish the layer's attention, routing and shared expert",
+                          err, ds4_env_ms("DS4_CHUNK_WAIT_MS", ds4_wait_ms())))
+            return false;
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         if (dump_r != nullptr && mi == 0) {
             const size_t nk = (size_t) T * l.k_exp, np = (size_t) T * kPicks;
@@ -10448,8 +10470,10 @@ struct Model::Impl {
     // this thread silently (W2 in the hunt report: the last unbounded wait on the prompt path's caller side).  It runs on
     // a thread of its own; on the deadline the caller gets the error instead of a zombie, and the orphan thread stays in
     // the driver until the process ends - the only alternative is the silent hang this exists to remove.
-    bool wait_bounded(dpct::queue_ptr q, const std::string &what, std::string &err) {
-        const long long ms = ds4_wait_ms();
+    // ms < 0: DS4_WAIT_S (the port's default bound).  DS4_CHUNK_WAIT_MS is what a caller inside a prompt chunk passes
+    // (it is the same clock the run's own watchdog uses, so the layer that stands still is the one named).
+    bool wait_bounded(dpct::queue_ptr q, const std::string &what, std::string &err, long long ms = -1) {
+        if (ms < 0) ms = ds4_wait_ms();
         auto fut = std::async(std::launch::async, [q] {
             /*
             DPCT1093:200: The "q" device may be not the one intended for use. Adjust the selected device if
@@ -11177,7 +11201,23 @@ struct Model::Impl {
         // kv_only, the cut's chunk through those over all its rows and through the rest from the cut on (Run::r0, a
         // view of its buffers), the chunks after it through every layer - each layer's experts read as without the
         // skip.  One GPU (DS4_YOCO=1; 0: off); not with every row's logits (tests)
-        const int yl = logits_rows > kWin ? -1 : yoco_layer();
+        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
+        // [65600] The skip splits a run into "the chunks before the cut" and "the cut's chunk", and it needs the cut
+        // to be one of them: at nc = 2 that is chunk 0 and chunk 1, and it works (64,000 rows: 2 x 32,000, 355.87
+        // tok/s).  At nc >= 3 the split adds a *middle* chunk - neither the first (p0 = 0) nor the cut's - and on the
+        // B70 the device never retires that chunk's layers: 65,600 rows (per 21,867) stands in layer_chunk's
+        // per-layer `s->wait()` (ds4_model.dp.cpp:10009) at chunk 1, layer 0, p0 = 21,867 for as long as it is given
+        // (measured 2026-10-31 under DS4_LAUNCH_LOG: the launches it had queued there are the same ones chunk 0 ran
+        // fine, and no 16-bit, grid or buffer-size quantity crosses anything between 64,000 and 65,600 rows).  The
+        // skip is an optimisation only - with it off every row keeps its own layers and the sums are the same up to
+        // the experts' order - so drop it where it would split the run that way.  DS4_YOCO=1 (or 2) forces it back
+        // for the A/B.
+        const bool yoco_forced = [] {
+            const char* v = std::getenv("DS4_YOCO");
+            if (v == nullptr) v = std::getenv("STRATA_DS4_PROMPT_SKIP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const int yl = logits_rows > kWin || (nc > 2 && !yoco_forced) ? -1 : yoco_layer();
         // (DS4_YOCO_KEEP=<rows>: fewer - DeepSeek's own serving replays the last 128 tokens through those layers
         //  (DeepInfer's "SWA bounded replay"), which shifts the answers a little; at least one window)
         static const int keep_env = std::getenv("DS4_YOCO_KEEP") ? std::atoi(std::getenv("DS4_YOCO_KEEP")) : 0;
@@ -11185,7 +11225,6 @@ struct Model::Impl {
                          : keep_env > 0 ? std::max(keep_env, g.win)
                          : yoco_mode() == 2 ? g.win : (g.nl - yl) * (g.win - 1) + g.win;
         const int a = yl > 0 && n - keep >= kYocoMin ? n - keep : 0;
-        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
         if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "forward_chunks n %d nc %d per %d\n", n, nc, per);
         // [2e16] the workers hold this run (and errs) by reference for as long as they run.  A bounded wait may
         // return while a wedged worker still holds it, so both live on the heap: the closure keeps them alive.
