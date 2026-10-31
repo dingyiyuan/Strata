@@ -11249,16 +11249,18 @@ struct Model::Impl {
             });
         }
         // [2e16] a bounded wait: a device worker that never returns used to spin here for ever with no output (only the
-        // flow's ring slot was bounded).  DS4_CHUNK_WAIT_MS (or DS4_WAIT_S: seconds) bounds it; 0 restores the old
-        // behaviour.  On the deadline the run ends with an error that names the worker and the stage it is in, instead
-        // of a zombie that only a reboot frees.  180 s is far above a healthy chunk (seconds) and the flow's own slot
-        // bound, so nothing on the normal path is cut.
+        // flow's ring slot was bounded).  The bound is on *no progress*, not on the run: every worker that is not idle
+        // contributes its stage, chunk and layer to a fingerprint, and any change in it moves the deadline.  A healthy
+        // prompt therefore never trips it however long it is (100,000 tokens is minutes), while a worker that stopped
+        // advancing it (a kernel that never retires, a lost flag) is named after wait_ms of standing still.
+        // DS4_CHUNK_WAIT_MS (or DS4_WAIT_S: seconds) sets it; 0 restores the old unbounded behaviour.
         static const long long wait_ms = [] {
             const long long ms = ds4_env_ms("DS4_CHUNK_WAIT_MS", ds4_wait_ms());
-            std::fprintf(stderr, "ds4: a prompt run's device workers are waited for at most %lld ms (DS4_CHUNK_WAIT_MS / DS4_WAIT_S; 0: no bound)\n", ms);
+            std::fprintf(stderr, "ds4: a prompt run's device workers are given %lld ms without progress before the run is failed (DS4_CHUNK_WAIT_MS / DS4_WAIT_S; 0: no bound)\n", ms);
             return ms;
         }();
-        const auto t_wait0 = std::chrono::steady_clock::now();
+        auto t_wait0 = std::chrono::steady_clock::now();
+        unsigned long long fp_last = 0;
         size_t reported = 0;
         for (;;) {
             bool all = true;
@@ -11284,13 +11286,28 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
+            if (wait_ms > 0) {
+                // the progress fingerprint: any worker's stage / chunk / layer, and how many chunks are reported
+                unsigned long long fp = (unsigned long long) reported;
+                for (size_t di = 0; di < workers.size(); ++di) {
+                    if (workers[di]->idle()) continue;
+                    fp = fp * 1099511628211ull + 1;
+                    fp += (unsigned long long) workers[di]->st.load(std::memory_order_acquire) * 2654435761ull;
+                    fp += (unsigned long long) (workers[di]->st_k.load(std::memory_order_relaxed) + 1) * 40503ull;
+                    fp += (unsigned long long) (workers[di]->st_il.load(std::memory_order_relaxed) + 1) * 65599ull;
+                }
+                if (fp != fp_last) {   // (the run advanced: the deadline moves with it)
+                    fp_last = fp;
+                    t_wait0 = std::chrono::steady_clock::now();
+                }
+            }
             if (wait_ms > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - t_wait0).count() > wait_ms) {
                 std::string who;
                 for (size_t di = 0; di < workers.size(); ++di)
                     if (!workers[di]->idle())
                         who += " " + std::to_string(di) + " (" + workers[di]->stage_str() + ")";
-                err = "the prompt run's device worker(s)" + who + " did not return in " + std::to_string(wait_ms) +
+                err = "the prompt run's device worker(s)" + who + " made no progress for " + std::to_string(wait_ms) +
                       " ms (chunks " + std::to_string(run.T.size()) + ", the last chunk reported " +
                       std::to_string(reported) + "; DS4_WAIT_S=0 removes the bound)";
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
