@@ -277,6 +277,12 @@ void route_ahead(const float *logits, const float *bias, int n, int m, int T,
 void zc_stage(unsigned long long *plan, const int *idx,
               const unsigned long long *zc_tab, int k, uint8_t *stage,
               size_t stride, size_t bytes, dpct::queue_ptr s);
+/// [port] DS4_DECODE_GPU: a decode token's k experts staged in pinned host memory (stage slot i, stride apart) into the
+/// expert ring's slots (pick i into slot i, ring_stride apart, `bytes` each), the plan's rows pointed at them.  staged
+/// (a host int: the answer's pad[0]) must equal k, else nothing happens and the plan stays the router's.
+void decode_ring_copy(unsigned long long *plan, uint8_t *ring, size_t ring_stride,
+                      const uint8_t *stage, size_t stage_stride, size_t bytes,
+                      int k, const int *staged, dpct::queue_ptr s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned *seq_ptr, unsigned seq, dpct::queue_ptr s);
 /// A chunk's routed experts as sorted rows: the picks (t, i < k) of T tokens (idx rows kPicks apart) by the virtual
