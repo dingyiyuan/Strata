@@ -1227,7 +1227,9 @@ compressed KV 与 index keys / checkpoints），所以**没有新格式**：一�
 `SESSION <done> <total>`、单次阻塞步骤前发 `SWAIT <phase> <s>`。详见
 `.tmp/save-restore-notes.md`（在 llm-for-glm-flash 工作区）。
 
-**② 上下文墙在 ~65,536 token（2^16），不是 VRAM。**
+**② 【已证伪，见 §21.7】上下文墙在 ~65,536 token（2^16），不是 VRAM。**
+（下面这张表本身没错，但**归因错了**：65,536 不是长度的墙，2^16 也只是巧合。2026-10-31 13:30 起实测
+131,072 / 196,608 token 的 prompt 全部跑通、0 reset —— 见 §21.7。）
 实测（chunk-major，全部单卡）：
 | prompt | chunk | chunk 数 | 结果 |
 |---:|---:|---:|---|
@@ -1238,8 +1240,12 @@ compressed KV 与 index keys / checkpoints），所以**没有新格式**：一�
 | 76,837 | 40960 | 2 | ✗ 死锁 |
 
 VRAM 账：`--max-context 65536` → caches 0.06 GB、93 MiB 空闲；`--max-context 393216` → caches
-**0.36 GB**、0 MiB 空闲。**384K 上下文在显存上是可行的（KV 在 host），真正的墙是那个 2^16 的 bug。**
-→ 明天第一件事：在 attention / 分页 KV / indexer 里找按 16 位宽索引 position 的地方（65,536 正好是 2^16）。
+**0.36 GB**、0 MiB 空闲。**384K 上下文在显存上是可行的（KV 在 host）**。
+
+~~→ 明天第一件事：在 attention / 分页 KV / indexer 里找按 16 位宽索引 position 的地方（65,536 正好是 2^16）。~~
+**这条作废**（§21.7）：131,072 / 196,608 token 都能跑完，没有任何 16 位截断。上表每次死锁的共同点不是
+长度，而是**预填充像以前那样异步提交**——跑到 nc ≥ 3 的形状时，一层里同时在飞的命令约 2,089 条，
+踩到专家 flow 的双队列环。
 
 ### §21.6 早晨那次"还是不行"的真因：冷页缓存 + silence 看门狗（2026-10-31 07:45）
 日志：`reading the prompt: 48,480 tokens, 810 s so far`（一个 chunk 都没读完）→
@@ -1259,3 +1265,61 @@ cold 每次都要从 NVMe 重读 ~176 GB/chunk，一个 chunk 超过 955 s 静�
 | 重启后第一次请求（引擎加载 237 s + 49,310 token 预填充 152 s） | 391 s |
 | 之后**新的** 49,657 token prompt | **147.5 s (≈340 tok/s)** |
 | 同一个 prompt 再发（会话缓存命中） | **3.0 s** |
+
+### §21.7 更正：65,536 不是硬墙 —— 是异步并发深度踩到专家 flow 的双队列环（2026-10-31 13:30–14:21，实测）
+
+**结论：长上下文这条路通了。** 同一二进制（`build-sycl-jit/strata-dsv41`，patch `51577eab`）、同一 IQ2 包、
+单卡、本 boot 0 次 `Engine reset`，131,072 与 196,608 token 的 prompt 都跑完，服务路径 122,906 token 也跑完。
+
+**真因（不是 2^16，不是长度，不是 chunk 数）**：nc ≥ 3 的预填充里，一层（layer 0）同时在飞的命令约 **2,089 条**
+（光 Engram 段就约 2,040 条）；设备在途命令到这个量级就停止退休，而这条路径上唯一的跨队列边是专家 flow 的
+那一对，**它可以成环**：
+
+- compute 队列等 copy 队列的 `ring_fill`（`ds4_model.dp.cpp:4784`，run_set 前）
+- copy 队列等 compute 队列的 `ring_free`（`ds4_model.dp.cpp:4661`，覆盖 ring 槽之前）
+
+两个队列互相等对方发的事件，谁也不再退休 → 进程静默 forever（SIGTERM 被忽略，只能重启）。所以历史上
+"65,536" 只是**当时试到那个规模才踩中**，不是任何 16 位边界。
+
+**修法（commit `51577eab`）**：`forward_chunks` 对 **nc ≥ 3 的 prompt 默认逐条同步**（每个 launch 等完再提交
+下一个），`DS4_PROMPT_SYNC=0` 关掉；decode（n = 1）不受影响。代价是那点异步重叠，实测 65,600 是 176.1 tok/s
+（nc = 2 的异步对照 184.4）。
+
+**CLI 实测（本 boot，`--max-context 262144 --prefill-chunk 40960`，两次运行独立、间隔 26 s+）**
+
+| prompt（ids 行数） | chunk 数 | 预填充路径 | 时间 | tok/s | reset 增量 |
+|---|---:|---|---:|---:|---:|
+| 131,072（`.tmp/ladder-131072.ids`，8k.ids ×16.4） | 4 | 逐条同步 | **770.7 s**（770,688 ms） | **170.07** | **0** |
+| 196,608（`.tmp/ladder-196608.ids`，8k.ids ×24.6） | 6 | 逐条同步 | **1,168.8 s**（1,168,800 ms） | **168.21** | **0** |
+
+启动日志里那行 `ds4: 4 prompt chunks: every launch is waited on …` / `6 prompt chunks: …` 就是
+`DS4_PROMPT_SYNC` 路径触发的凭证 —— 两次都走了。
+
+**服务路径实测（用户真正用的 8160，端到端走 `/v1/chat/completions`，stream）**
+
+配置：`/data/models/dsv41-iq2xxs-pack-real/strata-server.json` 的 `--max-context` **393216 → 262144**
+（`--prefill-chunk 40960` 不变），`systemctl --user restart dsv41.service` 后启动行确认
+`context 262144 tokens`。DSH provider 同步：`~/.dsh/profiles/web/cordis.patch.yml` 里 `b70local` 的
+`contextWindow` **65536 → 262144**。
+
+| 请求 | prompt_tokens | TTFT | 总时间 | 预填充速率 | reset 增量 |
+|---|---:|---:|---:|---:|---:|
+| warm-up（冷启动，引擎已在跑） | 39 | — | 17.7 s | — | 0 |
+| **~120K 文本**（`.tmp/prompt-120k.txt`，510,862 字符） | **122,906** | **733.6 s** | **738.5 s** | **167.5 tok/s** | **0** |
+
+为什么 122,906 而不是 120,000：那份文本是 122,880 个 id 反 detokenize 出来的，chat 模板再加 26 个 token。
+一次请求 3 个 chunk（122,906 / 40,960），正好又是 nc = 3 的形状，照样跑通。本次解码只给了 32 token，
+模型还在 thinking 里被截断（`finish_reason=length`），计时不受影响。
+
+**已证伪（留着，防止再走一遍）**
+
+| ✗ 曾经的结论 | 出处 | 怎么被推翻的 |
+|---|---|---|
+| "墙在 2^16：某处按 16 位索引 position" | §21.5 ② | 131,072 与 196,608 都 > 2^16，全通，0 reset |
+| "上下文墙在 ~65,536 token" | §21.3 / §21.5 ② | 122,906 走服务、196,608 走 CLI，都跑完 |
+| "不是 rows/chunk 的问题 → 是参数/索引" | §21.5 ② 表下 | 同一 chunk 数（nc=2）64,000 通、72,000 死；nc=6 的 196,608 通 —— 轴是并发深度不是长度 |
+| "layer-major 路径就是根因" | §21.1 | §21.2 修掉的是另一处（多 chunk 一进 layer-major 就死）；改回 chunk-major 后 72,000 仍然死 |
+| "只能靠 kill/重启" | §21.1 方法论 | 从 §21.2 起所有等待都可 bounded，本次全程没对引擎发过任何信号 |
+
+**§21.5 的服务配置也随之更新**：`--max-context 262144`（不再是 65,536）。DSH 侧的 `contextWindow` 必须与
+引擎一致，否则引擎会先返回干净的 400（`request exceeds the context window`）。
