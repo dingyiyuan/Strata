@@ -4433,41 +4433,27 @@ void zc_stage(unsigned long long *plan, const int *idx,
                       stage, stride);
 }
 
-// [port] DS4_DECODE_GPU: a decode token's experts, staged by the CPU lane in pinned host memory (stage slot i for pick
-// i, in the ring's blob layout), copied into the expert ring and the plan's rows pointed at the copies - one kernel, so
-// nothing pageable is ever handed to the device and the plan is patched on the device, in order, before the expert
-// kernels read it.  staged: the request's answer (resps[slot].pad[0]): k when the CPU lane staged them - otherwise the
-// plan is left alone and the CPU lane's part is used, exactly as before.
-void decode_ring_copy_kernel(unsigned long long *__restrict plan,
-                             uint8_t *__restrict ring, size_t ring_stride,
-                             const uint8_t *__restrict stage,
-                             size_t stage_stride, size_t bytes, int k,
+// [port] DS4_DECODE_GPU: the plan's k rows pointed at the expert ring's slots (pick i at ring + i * ring_stride), after
+// the layer's host side copied its staged experts there through the queue (the copy engine: the flow path's
+// staging -> ring copies).  Nothing is copied here - a compute kernel reading the 2.1 GB pinned staging was the one
+// change in this path that faulted the ccs engine (2026-10-31, 0xeaaf... host VA, AccessType 0, CAT error 18) - only
+// the plan is written, on the device, ordered before the expert kernels read it.  staged: the request's answer
+// (resps[slot].pad[0]), k when the CPU lane staged them: otherwise the plan is left as the router wrote it and the
+// answer's part is used, exactly as before.
+void decode_plan_ring_kernel(unsigned long long *__restrict plan,
+                             const unsigned char *__restrict ring,
+                             size_t ring_stride, int k,
                              const int *__restrict staged) {
-    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    if (*staged != k) return;
-    const int i = item_ct1.get_group(1);
-    uint8_t *dst = ring + (size_t) i * ring_stride;
-    const uint8_t *src = stage + (size_t) i * stage_stride;
-    const size_t n = bytes / 16;
-    const sycl::uint4 *sp = (const sycl::uint4 *) src;
-    sycl::uint4 *dp = (sycl::uint4 *) dst;
-    for (size_t o = (size_t) item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                    item_ct1.get_local_id(2);
-         o < n; o += (size_t) item_ct1.get_group_range(2) *
-                     item_ct1.get_local_range(2))
-        dp[o] = sp[o];
-    if (item_ct1.get_group(2) == 0 && item_ct1.get_local_id(2) == 0) {
-        for (size_t o = n * 16; o < bytes; ++o) dst[o] = src[o];
-        plan[i] = (unsigned long long) dst;
-    }
+    const int i =
+        sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_local_id(2);
+    if (i >= k || *staged != k) return;
+    plan[i] = (unsigned long long) (ring + (size_t) i * ring_stride);
 }
 
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
-void decode_ring_copy_kernel_wrapper(unsigned long long *__restrict plan,
-                                     uint8_t *__restrict ring,
-                                     size_t ring_stride,
-                                     const uint8_t *__restrict stage,
-                                     size_t stage_stride, size_t bytes, int k,
+void decode_plan_ring_kernel_wrapper(unsigned long long *__restrict plan,
+                                     const unsigned char *__restrict ring,
+                                     size_t ring_stride, int k,
                                      const int *__restrict staged) {
     sycl::queue queue = *dpct::kernel_launcher::_que;
     unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
@@ -4475,19 +4461,16 @@ void decode_ring_copy_kernel_wrapper(unsigned long long *__restrict plan,
 
     queue.parallel_for(
         nr, [=](sycl::nd_item<3> item_ct1) {
-            decode_ring_copy_kernel(plan, ring, ring_stride, stage, stage_stride,
-                                    bytes, k, staged);
+            decode_plan_ring_kernel(plan, ring, ring_stride, k, staged);
         });
 }
 
-void decode_ring_copy(unsigned long long *plan, uint8_t *ring,
-                      size_t ring_stride, const uint8_t *stage,
-                      size_t stage_stride, size_t bytes, int k,
-                      const int *staged, dpct::queue_ptr s) {
-    if (k <= 0 || bytes == 0) return;
-    strata_ds4_launch(decode_ring_copy_kernel_wrapper, dpct::dim3(64, k), 256, 0,
-                      s, plan, ring, ring_stride, stage, stage_stride, bytes, k,
-                      staged);
+void decode_plan_ring(unsigned long long *plan, const uint8_t *ring,
+                      size_t ring_stride, int k, const int *staged,
+                      dpct::queue_ptr s) {
+    if (k <= 0) return;
+    strata_ds4_launch(decode_plan_ring_kernel_wrapper, 1, 32, 0, s, plan, ring,
+                      ring_stride, k, staged);
 }
 
 void init_pre(float *pre, int T, dpct::queue_ptr s) {

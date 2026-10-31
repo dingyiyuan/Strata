@@ -8770,13 +8770,29 @@ struct Model::Impl {
         }
         return k;
     }
-    // the layer's half, after the answer: the staged experts copied into the ring's slots and the plan's rows pointed
-    // at the copies - one kernel on the device (ds4_kernels' decode_ring_copy), which also checks the answer's
-    // pad[0] == k, so nothing pageable is handed to the device and a request the CPU lane did not stage leaves the
-    // router's plan alone (its part is then used, as before)
-    void decode_gpu_kick(Dev& d, const Layer& l, Chunk& c, int slot, dpct::queue_ptr s) {
-        decode_ring_copy(d.plan_ptr, c.ring, c.ring_stride, c.stage, c.stage_stride, l.blob, l.k_exp,
-                         &resps[(size_t) slot].pad[0], s);
+    // the layer's half, after the answer: the staged experts copied into the ring's slots by the queue (the copy
+    // engine - the flow path's own staging -> ring route: a compute kernel reading the pinned staging faulted the card)
+    // and the plan's rows then pointed at them by a kernel that checks the answer's pad[0] == k, so a request the CPU
+    // lane did not stage leaves the router's plan alone (its part is then used, as before)
+    bool decode_gpu_kick(Dev& d, const Layer& l, Chunk& c, int slot, unsigned sq, std::string& err, dpct::queue_ptr s) {
+        // the host waits for the answer here (the device's wait_seq, submitted just before, is only the ordering that
+        // keeps the copies behind the routing): the staging slots are the CPU lane's, written before it published
+        const unsigned* p = (const unsigned*) &resps[(size_t) slot].seq;
+        const double t0 = now_ms();
+        for (long spins = 0; *(volatile const unsigned*) p != sq; ++spins) {
+            if ((spins & 4095) == 0 && now_ms() - t0 > 60000.0) {
+                err = "layer " + std::to_string(l.il) + ": the decode's service thread did not answer";
+                return false;
+            }
+            cpu_relax();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (resps[(size_t) slot].pad[0] != l.k_exp) return true;   // (the CPU lane computed them)
+        for (int i = 0; i < l.k_exp; ++i)
+            CK(DPCT_CHECK_ERROR(s->memcpy(c.ring + (size_t) i * c.ring_stride,
+                                          c.stage + (size_t) i * c.stage_stride, l.blob)));
+        decode_plan_ring(d.plan_ptr, c.ring, c.ring_stride, l.k_exp, &resps[(size_t) slot].pad[0], s);
+        return true;
     }
 
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
@@ -12563,7 +12579,7 @@ struct Model::Impl {
                 const bool dgpu = lead && T == 1 && decode_gpu_layer(l);
                 if (dgpu) {
                     if (lead) wait_seq(&resps[slot].seq, sq, s);
-                    decode_gpu_kick(d, l, *chunks[(size_t) l.dev], slot, s);
+                    if (!decode_gpu_kick(d, l, *chunks[(size_t) l.dev], slot, sq, err, s)) return false;
                 }
                 if (zc_stage_buf != nullptr && l.zc_tab != nullptr && !dgpu)   // (the store's experts copied to VRAM at the PCIe rate first)
                     zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
