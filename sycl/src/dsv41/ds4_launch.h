@@ -12,6 +12,7 @@
 #elif defined(SYCL_LANGUAGE_VERSION)
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,6 +96,21 @@ inline void strata_ds4_launch_at(const char *file, int line,
         std::fprintf(stderr, "ds4 launch SKIPPED at %s:%d (DS4_SKIP_LAUNCH)", file, line);
         std::fputc('\n', stderr);
         return;
+    }
+    // [port] Niko1221/Strata#2911 (#2743): on CUDA a grid's y is at most 65535 and the prompt path launches one grid
+    // row per token of the chunk, so upstream caps a named --prefill at 65280.  This port has no such limit - the grid
+    // goes onto nd_range<3>, whose ranges are size_t (dpct/kernel.hpp:490) - and its chunk is already at most
+    // kMaxChunk = 32768 (ds4_model.dp.cpp:2606), so a launch above 65535 here means some path bypassed that ceiling.
+    // Naming the site is the difference between "a hang on the prompt path" and "a grid-limit overflow": print it once
+    // per site rather than per launch.
+    if (grid.y > 65535u || grid.z > 65535u) {
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16) {
+            std::fprintf(stderr, "ds4 launch %s:%d grid=%u,%u,%u is past CUDA's 65535 grid rows (#2911); SYCL does not "
+                                 "limit it, and this port's chunk cap (32768 rows) says it should not happen\n",
+                         file, line, grid.x, grid.y, grid.z);
+            std::fflush(stderr);
+        }
     }
     dpct::kernel_launcher::launch(kernel, grid, block, (unsigned int)shared, stream,
                                   static_cast<KA>(args)...);

@@ -1915,6 +1915,22 @@ int main(int argc, char **argv) try {
                                      : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
             o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+            // Niko1221/Strata#2911 (#2743): the prompt path launches kernels with one grid row per token of the chunk
+            // (the token embedding, the GDN q/k norm, ...), and on CUDA a grid's y is at most 65535 - so upstream caps
+            // a named --prefill there.  That is the whole of #2911: 9 lines in src/program/generate.cpp, no kernel
+            // changed ("the per-token grid launches themselves are left as they are").  The port keeps the same
+            // ceiling so its chunking matches upstream's.  It is not a fix for a hang HERE, though: this build maps
+            // the grid onto nd_range<3>, whose ranges are size_t (sycl/include/dpct/kernel.hpp:490), so it has no
+            // 65535 limit at all, and the engine's own ceiling is already kMaxChunk = 4 * kVlRows = 32768
+            // (ds4_model.dp.cpp:2606) - every per-token launch is under 65535 for any prompt length.  See
+            // docs/DSV41_SYCL_PORT.md §21.5: the 65,536-token wall here is not a grid dimension.
+            constexpr int64_t kMaxPrefillChunk = 65280;   // 65280 = the largest multiple of 256 under that limit
+            if (o.prefill_chunk > kMaxPrefillChunk) {
+                std::fprintf(stderr, "strata: --prefill %s: a prompt chunk is at most %lld tokens (one grid row per token, "
+                                     "#2743); using %lld\n", v.c_str(), (long long) kMaxPrefillChunk,
+                             (long long) kMaxPrefillChunk);
+                o.prefill_chunk = kMaxPrefillChunk;
+            }
         }
         else if (a == "--no-split-rows") o.no_split_rows = true;
         else if (a == "--no-prefill-borrow") { o.no_prefill_borrow = true; borrow_explicit = true; }
