@@ -1323,3 +1323,34 @@ cold 每次都要从 NVMe 重读 ~176 GB/chunk，一个 chunk 超过 955 s 静�
 
 **§21.5 的服务配置也随之更新**：`--max-context 262144`（不再是 65,536）。DSH 侧的 `contextWindow` 必须与
 引擎一致，否则引擎会先返回干净的 400（`request exceeds the context window`）。
+
+### §21.7.1 可选 A/B：`DS4_RING_DEP=host` —— 把 copy → compute 这条边从队列上摘掉（2026-10-31 14:31，实测通过）
+
+**改法**（`sycl/src/dsv41/ds4_model.dp.cpp`，flow_pump 的 DMA 段，4661 那一行）：`DS4_RING_DEP=host` 时
+copy 队列**不再**对 `ring_free[r]` 提交 barrier，改由 pump 线程自己等这个事件（有界轮询，界取
+`DS4_RING_WAIT_MS`，超时把 `"the expert ring slot r was not freed in N ms (DS4_RING_DEP=host)"` 写进 `err`
+干净返回）。这样跨队列边只剩 copy → compute（`ring_fill`），**环在结构上不可能成**。默认**不开**，行为不变。
+
+**实测（本 boot，65,600 行，`--prefill-chunk 32768 --max-context 131072`，两次独立运行）**
+
+| 形状 | 预填充 | tok/s | 生成的 token | Engram rows | reset |
+|---|---:|---:|---|---:|---:|
+| 同步（`DS4_PROMPT_SYNC` 默认，patch 51577eab） | 372,513 ms | 176.10 | — | 3,148,800 | 0 |
+| **异步 + `DS4_RING_DEP=host`（第 1 次）** | **184,052 ms** | **356.42** | `54994` | 3,148,800 | **0** |
+| **异步 + `DS4_RING_DEP=host`（第 2 次）** | **183,997 ms** | **356.53** | `54994` | 3,148,800 | **0** |
+
+两次都 0 reset、未出现任何 bounded wait 的报错、Engram 行数（65,600 × 48）与同步那次**完全一致**、生成的
+下一个 token 也一致 —— 同一个活，做完了，没走捷径。
+
+**为什么是 2 倍而不是"176 → 184"**：§21.7 里那个"异步天花板 184.4 tok/s"是 **`DS4_YOCO=0`** 的那次对照
+（每个 token 都要多算一部分层，本身就更重），不是同一种活。同一种活（yoco 默认）的异步本来就在
+356–442 tok/s 这一档（8K 单 chunk 355；64,000 nc=2 442）。**同步的代价不是"少一点重叠"，而是把 128 GB
+的专家读和 compute 完全串起来**，在这台 I/O 受限的机器上就是 2 倍。
+
+**默认值没有改回 0**（`DS4_PROMPT_SYNC` 仍然随 nc ≥ 3 默认开），理由：本 patch 只覆盖**专家 flow 的 DMA
+段**；`51577eab` 里点名的**批量路径**（10167 / 4247）有一模一样的那对边，没有被改成 host 依赖。全局翻转默认值
+= 把所有形状都推到没测过的异步路径上，不值。要在这台服务上吃这 2 倍，改成显式 opt-in 即可：
+`strata-server.json` 的 `env` 里加 `"DS4_RING_DEP": "host"`、`"DS4_PROMPT_SYNC": "0"`。
+
+**注意二进制版本**：131K / 196K / 122,906 那三组数字是**加这个 flag 之前**的二进制测的；14:29 重新编译后
+默认路径（不设 `DS4_RING_DEP`）逐字未变（多出来的代码只在 flag 打开时进入），所以那三组数字依然有效。

@@ -4658,9 +4658,39 @@ struct Model::Impl {
             // barrier queued ahead of the copy.  DS4_HOST_COPY=0: the queue's path, for the A/B.
             // (the slot's last use, as an ordering of the copy stream - the direct flow, whose reads land in the slot
             // itself, needs exactly this and nothing more: waiting for it on the CPU here stalls the pump thread)
-            if (c.n_dma >= R) CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
+            // [port] DS4_RING_DEP=host: the copy stream no longer waits on the compute stream's ring_free through
+            // its own queue.  That edge, with the compute stream's wait on ring_fill below (4785), is the pair that
+            // can close a cycle - compute waiting on a fill the copy will only queue once the compute's slot is
+            // free.  The pump thread waits here instead, so the only cross-queue edge left runs copy -> compute.
+            static const bool ring_dep_host = [] {
+                const char *v = std::getenv("DS4_RING_DEP");
+                return v != nullptr && std::strcmp(v, "host") == 0;
+            }();
+            if (c.n_dma >= R && !ring_dep_host)
+                CK(DPCT_CHECK_ERROR((c.cs)->ext_oneapi_submit_barrier({*c.ring_free[r]})));
             const bool hc = !it.direct && ds4_port::host_copy_on() && ds4_port::cpu_side(dst) &&
                             ds4_port::cpu_side(it.src[0]) && ds4_port::cpu_side(it.src[2]);
+            if (ring_dep_host && c.n_dma >= R && !hc) {
+                // (bounded, like the direct flow's slot wait: a slot whose last use never retires ends the run with
+                // a reason naming it instead of hanging the pump thread for good)
+                static const int dep_wait_ms = [] {
+                    const char *v = std::getenv("DS4_RING_WAIT_MS");
+                    return v != nullptr ? std::atoi(v) : 180000;
+                }();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (;;) {
+                    if (c.ring_free[r]->get_info<sycl::info::event::command_execution_status>() ==
+                        sycl::info::event_command_status::complete)
+                        break;
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+                            .count() > dep_wait_ms) {
+                        err = "the expert ring slot " + std::to_string(r) + " was not freed in " +
+                              std::to_string(dep_wait_ms) + " ms (DS4_RING_DEP=host)";
+                        return false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
             if (hc && c.n_dma >= R)
                 CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));   // (a host write is not ordered by the barrier)
             if (it.direct) {   // (already in the slot)
