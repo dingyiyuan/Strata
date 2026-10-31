@@ -78,6 +78,10 @@ struct Stats {
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     double cpu_ms = 0.0, gpu_wait_ms = 0.0;   // the CPU lane's time; the host's waits for the routing
     double layer_ms = 0.0, head_ms = 0.0, engram_ms = 0.0;   // the layers' host time in all; the head's wait; Engram reads
+    // [head-split] DS4_HEAD_SPLIT: the layers' drain before the head's kernels and the head's own wait; the CPU
+    // lane's per-request latency (request seen -> answer published) and its gap (answer -> next request)
+    double head_pre_ms = 0.0, head_own_ms = 0.0, lane_lat_ms = 0.0, lane_gap_ms = 0.0;
+    int64_t lane_reqs = 0;
     int64_t eg_rows = 0, eg_hits = 0, eg_reads = 0;   // Engram rows asked for, served without a read, read from the files
     double eg_io_ms = 0.0;                            // the windows' Engram reads, issue to last done (mostly hidden)
     int64_t eg_cached = 0, eg_cache_cap = 0;          // the row cache's rows held, its capacity

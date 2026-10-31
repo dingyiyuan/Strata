@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/cache_control_properties.hpp>
 #include <dpct/dpct.hpp>
 // (ds4_nanosleep is in ds4_launch.h: every file that spins on a host flag includes it)
 #include "ds4_launch.h" // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
@@ -3324,22 +3325,29 @@ void publish_kernel_wrapper(Req *req, int T, unsigned int seq, int na0,
         });
 }
 
-void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
+// [port] Reading a host-side flag from a kernel: a `volatile` load is served from the GPU's L3 on an Arc (xe driver)
+// and NEVER sees the host's store, so the spin below ran its whole bound at every layer instead of the lane's answer
+// (measured: 200,000 cached reads = 6.86 ms a layer, 40 layers = 274 ms of every decode token, whatever the CPU lane
+// did).  An uncached L1+L3 read hint goes to memory every time - the same construct as strata/sycl_doorbell.hpp's
+// sys_load, which the rest of the port already uses for this handshake (2.4 us a read there).
+using ds4_uncached_read = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::read_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached,
+        sycl::ext::oneapi::experimental::cache_level::L1, sycl::ext::oneapi::experimental::cache_level::L3>>));
+inline unsigned ds4_sys_load(const unsigned* p) {
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    sycl::ext::oneapi::experimental::annotated_ptr<unsigned, ds4_uncached_read> u(const_cast<unsigned*>(p));
+    return u[0];
+}
+
+void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq, int spins_max, int cached) {
     if (sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_local_id(2) !=
         0) return;
     // [port] bounded: the engine's other port bounds every spin on a host flag (sycl_doorbell.hpp).  An unbounded spin
     // here deadlocks the whole queue when the CPU's answer never becomes visible, and a hung kernel on this card costs a
-    // reboot.  200k iterations is ~2 ms on Xe.
-    for (int spins = 0; *(volatile const unsigned*) seq_ptr != seq; ++spins) {
-        if (spins > 200000) break;
-#if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700
-        /*
-        DPCT1008:715: __nanosleep function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
-        ds4_nanosleep(200);
-#endif
+    // reboot.  With the uncached read the bound is only a failure path: the lane's answer is seen ~1 ms in.
+    for (int spins = 0; (cached ? *(volatile const unsigned*) seq_ptr : ds4_sys_load(seq_ptr)) != seq; ++spins) {
+        if (spins > spins_max) break;
     }
     /*
     DPCT1078:191: Consider replacing memory_order::acq_rel with
@@ -3350,7 +3358,7 @@ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
 }
 
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
-void wait_seq_kernel_wrapper(const unsigned int *seq_ptr, unsigned int seq) {
+void wait_seq_kernel_wrapper(const unsigned int *seq_ptr, unsigned int seq, int spins_max, int cached) {
     sycl::queue queue = *dpct::kernel_launcher::_que;
     unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
     sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
@@ -3358,7 +3366,7 @@ void wait_seq_kernel_wrapper(const unsigned int *seq_ptr, unsigned int seq) {
 
     queue.parallel_for(
         nr, [=](sycl::nd_item<3> item_ct1) {
-            wait_seq_kernel(seq_ptr, seq);
+            wait_seq_kernel(seq_ptr, seq, spins_max, cached);
         });
 }
 
@@ -4359,7 +4367,13 @@ void wait_seq(const unsigned *seq_ptr, unsigned seq, dpct::queue_ptr s) {
     (void) seq_ptr; (void) seq; (void) s;
     return;
 #endif
-    strata_ds4_launch(wait_seq_kernel_wrapper, 1, 32, 0, s, seq_ptr, seq);
+    // the spin bound: reads of the host flag before the kernel gives up (a failure path now that the read is uncached;
+    // DS4_WAIT_SPINS overrides it - the A/B for how long a cached read made the bound run)
+    static const int spins_max = std::getenv("DS4_WAIT_SPINS") ? std::atoi(std::getenv("DS4_WAIT_SPINS")) : 200000;
+    // DS4_WAIT_CACHED=1: the pre-fix poll (a volatile load, which an Arc serves from L3 and never refreshes - the spin
+    // runs the whole bound every time).  The A/B that reproduces the 274 ms a token in this same binary.
+    static const int cached = std::getenv("DS4_WAIT_CACHED") ? std::atoi(std::getenv("DS4_WAIT_CACHED")) : 0;
+    strata_ds4_launch(wait_seq_kernel_wrapper, 1, 32, 0, s, seq_ptr, seq, spins_max, cached);
 }
 
 // the RAM store's experts for the device (a decode token, window of one): a pick the VRAM table left at 0 whose expert the store holds

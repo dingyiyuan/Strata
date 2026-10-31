@@ -5121,6 +5121,22 @@ struct Model::Impl {
         if (di == head_dev) {
             head = d.head;
             norm_w = d.norm_w;
+            // [head-split] where the head's weights live: a device USM block is read in place by the kernels (no host
+            // traffic a token); host USM would be read over PCIe every token.  DS4_HEAD_SPLIT only, one line at load.
+            if (std::getenv("DS4_HEAD_SPLIT") != nullptr) {
+                const Tensor* th = pk.get("head.weight");
+                const void* rawp = d.head.fmt != 0 ? d.head.raw : (const void*) d.head.trellis;
+                const auto pt = sycl::get_pointer_type(rawp, dpct::get_in_order_queue().get_context());
+                const char* ptn = pt == sycl::usm::alloc::device ? "device USM (resident, read in place)"
+                                : pt == sycl::usm::alloc::shared ? "shared USM"
+                                : pt == sycl::usm::alloc::host ? "HOST USM (read over PCIe every use)" : "unknown";
+                std::fprintf(stderr,
+                             "ds4 head-split: head.weight %s %llu MB in the pack; Mat fmt %d k %d n %d ld %d; %s\n",
+                             th != nullptr ? th->dtype.c_str() : "(none)",
+                             (unsigned long long) ((th != nullptr ? th->bytes : 0) >> 20), d.head.fmt, d.head.k,
+                             d.head.n, d.head.ld, ptn);
+                std::fflush(stderr);
+            }
             d_norm = d.d_norm;
             if (g.n_mtp > 0) {
                 const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
@@ -8831,6 +8847,10 @@ struct Model::Impl {
         unsigned next = 1;
         auto last = std::chrono::steady_clock::now();
         std::vector<Ent> ents;
+        // [head-split] DS4_HEAD_SPLIT: the lane's own ledger - how long one request takes it (seen -> answer published)
+        // and how long it waits between requests (the gap the device's pacing shows).  Off: not a clock read.
+        const bool lane_log = std::getenv("DS4_HEAD_SPLIT") != nullptr;
+        double t_last_pub = 0.0, t_obs = 0.0;
         while (!quit.load(std::memory_order_relaxed)) {
             Req& r = reqs[next % kRing];
             if (*(volatile unsigned*) &r.seq != next) {
@@ -8840,6 +8860,10 @@ struct Model::Impl {
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
+            if (lane_log) {
+                t_obs = now_ms();
+                if (t_last_pub > 0.0) st.lane_gap_ms += t_obs - t_last_pub;
+            }
             const int li = layer_of[next % kRing].load(std::memory_order_acquire);
             if (std::getenv("DS4_PORT_MAILBOX") != nullptr) {   // [port] debug: does the device's request reach the CPU?
                 std::fprintf(stderr, "ds4 mailbox: request %u (layer %d)\n", next, li);
@@ -8995,6 +9019,11 @@ struct Model::Impl {
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
+            if (lane_log) {
+                t_last_pub = now_ms();
+                st.lane_lat_ms += t_last_pub - t_obs;
+                ++st.lane_reqs;
+            }
             if (std::getenv("DS4_PORT_MAILBOX") != nullptr) {
                 std::fprintf(stderr, "ds4 mailbox: answer %u\n", next);
                 std::fflush(stderr);
@@ -11769,6 +11798,14 @@ struct Model::Impl {
         Adjust the selected device if needed.
         */
         dpct::select_device(d.id);
+        // [head-split] DS4_HEAD_SPLIT: drain the layers before the head's kernels are enqueued, so the end-of-token
+        // wait splits into the layers' drain and the head's own GPU time.  One extra sync, only when asked for.
+        static const bool head_split_on = std::getenv("DS4_HEAD_SPLIT") != nullptr;
+        if (head_split_on) {
+            const double w0 = now_ms();
+            CK(DPCT_CHECK_ERROR(d.st->wait()));
+            st.head_pre_ms += now_ms() - w0;
+        }
         const int D = g.dim, H = g.hc;
         if (n_logits <= 0) return true;
         const int t0 = T - n_logits;
@@ -11869,7 +11906,10 @@ struct Model::Impl {
         dpct::select_device(d.id);
         const double th = now_ms();
         CK(DPCT_CHECK_ERROR(d.st->wait()));
-        st.head_ms += now_ms() - th;
+        const double hown = now_ms() - th;
+        st.head_ms += hown;
+        static const bool head_split_on = std::getenv("DS4_HEAD_SPLIT") != nullptr;
+        if (head_split_on) st.head_own_ms += hown;
         prof_collect();
         pos += T;
         st.tokens += T;

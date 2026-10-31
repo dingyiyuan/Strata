@@ -24,6 +24,7 @@
 // <ms>`, refused or failed by `SERR <invalid|storage|memory|io> <0|1> <reason>`.  It needs no slots (not even
 // STRATA_DS4_SLOT_KEEP) and crosses runs; a file is not portable between engine versions or models (its header's
 // identity says whose conversation it is).
+#include <sys/resource.h>   // getrusage: the decode's minor / major faults (proc_counters)
 #if defined(__APPLE__)
 #include <execinfo.h>
 #include <csignal>
@@ -94,6 +95,26 @@ long long io_read_bytes() {
 #else
     return -1;
 #endif
+}
+
+// [head-split] the process's own counters: rchar (every byte read() moved: a per-token weight re-read shows here, a
+// page in the page cache does not), and the minor / major faults (a page walked in through mmap shows as a minor fault)
+void proc_counters(long long& rchar, long long& minflt, long long& majflt) {
+    rchar = minflt = majflt = -1;
+#ifdef __linux__
+    if (std::FILE* f = std::fopen("/proc/self/io", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof line, f) != nullptr)
+            if (std::sscanf(line, "rchar: %lld", &rchar) == 1) break;
+        std::fclose(f);
+    }
+#endif
+    struct rusage ru;
+    std::memset(&ru, 0, sizeof ru);
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        minflt = (long long) ru.ru_minflt;
+        majflt = (long long) ru.ru_majflt;
+    }
 }
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -1689,6 +1710,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "prompt's Engram rows: %lld, %.1f%% without a read (repeats and the row cache), %lld read\n",
                      (long long) s0.eg_rows, 100.0 * (double) s0.eg_hits / (double) s0.eg_rows, (long long) s0.eg_reads);
     const long long io0 = io_read_bytes();
+    long long rc0 = 0, mf0 = 0, mj0 = 0, rc1 = 0, mf1 = 0, mj1 = 0;
+    proc_counters(rc0, mf0, mj0);
     std::vector<int> out;
     std::vector<double> tok_ms;   // (DS4_TOKLOG: each token's time since the one before - the latency ledger)
     double t_prev = t1;
@@ -1764,6 +1787,14 @@ int main(int argc, char** argv) {
                          "head wait %.2f, Engram reads %.2f\n",
                  (s.layer_ms - s0.layer_ms) / nt, (s.gpu_wait_ms - s0.gpu_wait_ms) / nt, (s.cpu_ms - s0.cpu_ms) / nt,
                  (s.head_ms - s0.head_ms) / nt, (s.engram_ms - s0.engram_ms) / nt);
+    if (std::getenv("DS4_HEAD_SPLIT") != nullptr) {   // [head-split] the layers' drain vs the head's own wait; the lane's ledger
+        const double lr = (double) std::max<int64_t>(1, s.lane_reqs - s0.lane_reqs);
+        std::fprintf(stderr,
+                     "decode per token (head-split): the layers' drain before the head %.2f ms, the head's own wait %.2f ms; "
+                     "CPU lane %.2f ms a request (%.1f requests a token), %.2f ms between requests\n",
+                     (s.head_pre_ms - s0.head_pre_ms) / nt, (s.head_own_ms - s0.head_own_ms) / nt,
+                     (s.lane_lat_ms - s0.lane_lat_ms) / lr, lr / nt, (s.lane_gap_ms - s0.lane_gap_ms) / lr);
+    }
     if (s.eg_rows > s0.eg_rows) {   // the Engram rows: how many the row cache served, the reads' time behind the layers
         const double rows = (double) (s.eg_rows - s0.eg_rows);
         std::fprintf(stderr, "Engram per token: %.0f rows, %.1f%% without a read (the row cache holds %lld of %lld), "
@@ -1772,7 +1803,12 @@ int main(int argc, char** argv) {
                      (long long) s.eg_cache_cap, (double) (s.eg_reads - s0.eg_reads) / nt, (s.eg_io_ms - s0.eg_io_ms) / nt,
                      (s.engram_ms - s0.engram_ms) / nt);
     }
+    proc_counters(rc1, mf1, mj1);
     const long long io1 = io_read_bytes();
+    if (std::getenv("DS4_HEAD_SPLIT") != nullptr && rc0 >= 0 && rc1 >= 0)   // [head-split] what a token touched
+        std::fprintf(stderr,
+                     "decode touched per token (head-split): rchar %.1f MB, minor faults %.0f, major faults %.1f\n",
+                     (double) (rc1 - rc0) / 1e6 / nt, (double) (mf1 - mf0) / nt, (double) (mj1 - mj0) / nt);
     if (io0 >= 0 && io1 >= 0)
         std::fprintf(stderr, "decode reads from the disk: %.1f MB a token\n", (double) (io1 - io0) / 1e6 / nt);
     if (s.skipped > s0.skipped)   // STRATA_DS4_DISK_SKIP_W
