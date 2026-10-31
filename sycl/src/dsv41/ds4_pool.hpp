@@ -89,9 +89,14 @@ public:
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         fn_ = &fn;
         total_.store(n, std::memory_order_release);
-        done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
-        gen_.store(g, std::memory_order_release);
+        {
+            // [2e16] done_ and gen_ together, under the lock work() takes for its increment: a job of an abandoned batch
+            // that finishes late sees the new gen_ and does not add its increment to this batch's count.
+            std::lock_guard<std::mutex> lk(done_mu_);
+            done_.store(0, std::memory_order_relaxed);
+            gen_.store(g, std::memory_order_release);
+        }
         if (sleeping_.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
