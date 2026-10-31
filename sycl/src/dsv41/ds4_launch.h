@@ -13,7 +13,10 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <memory>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 
@@ -23,6 +26,12 @@
 // contains that text into a no-op, which lets a bisect continue without another reboot (the numbers are then wrong: for
 // finding a hang, not for answers).
 namespace ds4_port {
+// [65600] ds4_model.dp.cpp turns this on for a prompt whose row count needs three chunks or more: see the long comment
+// by forward_chunks' PromptSyncGuard.  Everything else keeps the async queue it has always had.
+inline std::atomic<bool> &sync_prompt_launches() {
+    static std::atomic<bool> v{false};
+    return v;
+}
 inline bool launch_log() {
     static const bool v = std::getenv("DS4_LAUNCH_LOG") != nullptr;
     return v;
@@ -115,14 +124,59 @@ inline void strata_ds4_launch_at(const char *file, int line,
     dpct::kernel_launcher::launch(kernel, grid, block, (unsigned int)shared, stream,
                                   static_cast<KA>(args)...);
     if (std::getenv("DS4_LAUNCH_CHECK") != nullptr) std::fflush(stderr);   // a failing launch raises in the queue anyway
-    // DS4_SYNC_LAUNCH=1: wait on every launch and name the one that failed
-    if (std::getenv("DS4_SYNC_LAUNCH") != nullptr) {
-        try {
-            q.wait_and_throw();
-        } catch (const sycl::exception &e) {
-            std::fprintf(stderr, "ds4 launch failed at %s:%d: %s", file, line, e.what());
-            std::fputc('\n', stderr);
-            std::exit(3);
+    // DS4_SYNC_LAUNCH=1 (or a prompt run that turned sync_prompt_launches() on): wait on every launch, and name the
+    // one that failed
+    if (std::getenv("DS4_SYNC_LAUNCH") != nullptr ||
+        ds4_port::sync_prompt_launches().load(std::memory_order_relaxed)) {
+        // [65600] A sync wait on a card that has stopped retiring one kernel blocks for ever - the very zombie the
+        // bounded layer wait exists to prevent, and the only way out of it is a kill, which resets the engine.  So the
+        // sync wait is bounded too: DS4_SYNC_LAUNCH_MS (default 60000, 0 the old unbounded wait).  On the deadline the
+        // site printed is the kernel whose completion the device never reported; the process leaves by itself.
+        static const long long sync_ms = [] {
+            const char *v = std::getenv("DS4_SYNC_LAUNCH_MS");
+            return v != nullptr ? (long long) std::atoll(v) : 60000LL;
+        }();
+        sycl::queue *const qp = &q;
+        auto wait_one = [qp] { qp->wait_and_throw(); };
+        if (sync_ms <= 0) {
+            try {
+                wait_one();
+            } catch (const sycl::exception &e) {
+                std::fprintf(stderr, "ds4 launch failed at %s:%d: %s", file, line, e.what());
+                std::fputc('\n', stderr);
+                std::exit(3);
+            }
+        } else {
+            // (detached, not std::async: a std::future's destructor blocks until its task returns, so the std::async
+            // shape could never actually give up on the deadline - see wait_bounded in ds4_model.dp.cpp)
+            auto state = std::make_shared<std::atomic<int>>(0);   // 0: waiting, 1: returned, 2: threw
+            std::thread([qp, state] {
+                try {
+                    qp->wait_and_throw();
+                    state->store(1, std::memory_order_release);
+                } catch (...) {
+                    state->store(2, std::memory_order_release);
+                }
+            }).detach();
+            const auto t0 = std::chrono::steady_clock::now();
+            int st = 0;
+            while ((st = state->load(std::memory_order_acquire)) == 0) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+                        .count() > sync_ms) {
+                    std::fprintf(stderr,
+                                 "ds4 launch %s:%d did not retire in %lld ms - this is the kernel the device stopped "
+                                 "completing (DS4_SYNC_LAUNCH; DS4_SYNC_LAUNCH_MS=0 waits for ever)\n",
+                                 file, line, sync_ms);
+                    std::fflush(stderr);
+                    std::_Exit(4);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (st == 2) {
+                std::fprintf(stderr, "ds4 launch failed at %s:%d (the queue's wait threw)\n", file, line);
+                std::fputc('\n', stderr);
+                std::exit(3);
+            }
         }
     }
 }

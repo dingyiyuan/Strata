@@ -10474,26 +10474,31 @@ struct Model::Impl {
     // (it is the same clock the run's own watchdog uses, so the layer that stands still is the one named).
     bool wait_bounded(dpct::queue_ptr q, const std::string &what, std::string &err, long long ms = -1) {
         if (ms < 0) ms = ds4_wait_ms();
-        auto fut = std::async(std::launch::async, [q] {
+        // [65600] The thread is *detached*, not std::async: a std::future's destructor blocks until its task returns, so
+        // the std::async version of this (c16d7fa1) could never actually return on the deadline - the caller turned into
+        // exactly the zombie the bound exists to prevent (measured: the 11:34 and 11:52 runs printed the watchdog's
+        // error and then stayed alive holding the card).  A detached thread plus a state word that outlives this call
+        // is the shape that works: on the deadline the caller gets its error, the thread stays in the driver.
+        auto state = std::make_shared<std::atomic<int>>(0);   // 0: waiting, 1: the wait returned, 2: it threw
+        std::thread([q, state] {
             /*
             DPCT1093:200: The "q" device may be not the one intended for use. Adjust the selected device if
             needed.
             */
             DPCT_CHECK_ERROR(q->wait());
-        });
+            state->store(1, std::memory_order_release);
+        }).detach();
         if (ms <= 0) {
-            fut.get();
+            while (state->load(std::memory_order_acquire) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
             return true;
         }
-        if (fut.wait_for(std::chrono::milliseconds(ms)) != std::future_status::ready) {
-            err = what + " did not finish in " + std::to_string(ms) + " ms (DS4_WAIT_S; 0: no bound)";
-            return false;
-        }
-        try {
-            fut.get();
-        } catch (const sycl::exception &e) {
-            err = what + " failed: " + std::string(e.what());
-            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (state->load(std::memory_order_acquire) == 0) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() > ms) {
+                err = what + " did not finish in " + std::to_string(ms) + " ms (DS4_WAIT_S; 0: no bound)";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         return true;
     }
@@ -11282,6 +11287,33 @@ struct Model::Impl {
             halt_seen = -1;
         }
         bool halting = false;
+        // [65600] MEASURED, and the only thing that has ever made an nc >= 3 prompt run pass on the B70: with every
+        // launch waited on before the next is submitted (ds4_launch.h's DS4_SYNC_LAUNCH, which this turns on for the
+        // run) 65,600 rows - nc = 3, per 21,867, all 40 layers - complete in 431.6 s (152 tok/s) with no engine reset,
+        // where the same run asynchronously stands in chunk 1, layer 0 for ever.  The wall is therefore not the nc = 3
+        // shape, a chunk parameter or an index: it is a command that the device stops retiring once ~2,000 of them are
+        // outstanding (the chunk's Engram section alone submits that many), and the prime suspect is the expert flow's
+        // two-queue protocol (compute waits on the copy stream's ring_fill event, the copy stream on the compute's
+        // ring_free).  Until that pair is made cycle-free this is the difference between a run and a dead card: a
+        // workaround, not the root cause - and it costs ~20% of a long prompt's prefill (measured above).
+        // DS4_PROMPT_SYNC=0 turns it off (the A/B, and what a real fix should make unnecessary).
+        static const bool prompt_sync = [] {
+            const char *v = std::getenv("DS4_PROMPT_SYNC");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        // (a local class cannot name nc: the message is printed here, the guard only owns the flag)
+        const bool want_sync = prompt_sync && nc >= 3;
+        if (want_sync && !ds4_port::sync_prompt_launches().exchange(true))
+            std::fprintf(stderr, "ds4: %d prompt chunks: every launch is waited on before the next is submitted "
+                                 "(a workaround for the nc >= 3 stall; DS4_PROMPT_SYNC=0 turns it off)\n",
+                         nc);
+        struct PromptSyncGuard {
+            bool on = false;
+            explicit PromptSyncGuard(bool want) : on(want) {}
+            ~PromptSyncGuard() {
+                if (on) ds4_port::sync_prompt_launches().store(false, std::memory_order_release);
+            }
+        } sync_guard(want_sync);
         for (size_t di = 0; di < devs.size(); ++di) {
             stage_set((int) di, kStJobStart);
             workers[di]->submit([this, di, run_keep, errs_keep] {
