@@ -7702,7 +7702,10 @@ struct Model::Impl {
     /// then not trustworthy).  Run as before, minus the unbounded spin.
     bool run_nodes(int n, const std::function<void(int)>* f) {
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
-        pools[0]->help();
+        // [b5] DS4_LANE_NOHELP=1: the calling thread does not join the batch.  Diagnosis only: with the
+        // host not helping, the lane's throughput has to fall with the pool's thread count if it is
+        // compute-bound, and stay put if it is a fixed hand-off latency.
+        if (std::getenv("DS4_LANE_NOHELP") == nullptr) pools[0]->help();
         bool ok = true;
         for (int X = 0; X < NH; ++X) ok = pools[(size_t) X]->wait() && ok;   // [2e16] bounded
         return ok;
