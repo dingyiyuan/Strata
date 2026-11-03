@@ -1464,6 +1464,28 @@ struct Model::Impl {
         e = new sycl::event();
         return e;
     }
+    // [lead] DS4_TLOG host-side marks for the T>1 window path (prof_mark's own tlog only sees the T=1 stages).
+    static void tmark(int b) {
+        static const bool on = std::getenv("DS4_TLOG") != nullptr;
+        if (!on) return;
+        static double t_last = 0, acc[8] = {};
+        static long n = 0;
+        static bool reg = false;
+        if (!reg) {
+            reg = true;
+            std::atexit([] {
+                const double d = n > 0 ? (double) n : 1.0;
+                std::fprintf(stderr,
+                             "tmark per layer (%ld): attn->route %.2f  route->shared %.2f  shared->gateup %.2f  "
+                             "gateup->down %.2f  down->layer-end %.2f  (other b0 %.2f b3 %.2f) ms\n",
+                             n, acc[1] / d, acc[6] / d, acc[7] / d, acc[2] / d, acc[3] / d, acc[0] / d, acc[4] / d);
+            });
+        }
+        const double t = now_ms();
+        if (t_last > 0.0 && b >= 0 && b < 8) acc[b] += t - t_last;
+        t_last = t;
+        if (b == 5 || b == 3) ++n;   // [lead] the else-branch end, or the async window's end
+    }
     void prof_mark(const Dev& d, int stage) {
         if (std::getenv("DS4_TLOG") != nullptr) {   // [lead] the host's own phase times (ds4_dbg is always false on the SYCL build)
             static double t_last = 0, acc[5] = {0, 0, 0, 0, 0}; static long n = 0; static bool reg = false;
@@ -12855,6 +12877,7 @@ struct Model::Impl {
                           na[1]);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            tmark(6);   // [lead] routing+shared done (host)
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
@@ -12894,11 +12917,13 @@ struct Model::Impl {
                                      t_moe_n ? t_moe_dn / (double) t_moe_n : 0.0);
                     });
                 }
+                tmark(7);   // [lead] shared -> gate/up submit
                 const double m0 = tlog2 ? now_ms() : 0.0;
                 if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
                 else x3::moe_gate_up(ma, d.x, d.xg, s);
                 const double m1 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 3);
+                tmark(2);   // [lead] gate/up submitted (host), before the lane wait
                 if (lead && !dgpu) wait_seq(&resps[slot].seq, sq, s);   // (staged: waited for before the kernels)
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
@@ -12976,6 +13001,7 @@ struct Model::Impl {
             type of operand memory, so you may need to call wait() on event
             return by memcpy API to ensure synchronization behavior.
             */
+            tmark(3);   // [lead] moe down + post submitted
             CK(DPCT_CHECK_ERROR(s->memcpy(d.pre, d.f_pre, (size_t)T * 8 * 4)));
             prof_mark(d, 5);
             return true;
@@ -12988,6 +13014,7 @@ struct Model::Impl {
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
         const double ph0 = phases ? now_ms() : 0.0;
+        tmark(0);   // [lead] attention done
         gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
@@ -12999,6 +13026,7 @@ struct Model::Impl {
         operand memory, so you may need to call wait() on event return by memcpy
         API to ensure synchronization behavior.
         */
+        tmark(1);   // [lead] route done
         CK(DPCT_CHECK_ERROR(s->memcpy(h_idx, d.ridx, (size_t)T * kPicks * 4)));
         /*
         DPCT1124:536: cudaMemcpyAsync is migrated to asynchronous memcpy API.
@@ -13019,6 +13047,7 @@ struct Model::Impl {
         consumed by the program logic. This original code was replaced with 0.
         You may need to rewrite the program logic consuming the error code.
         */
+        tmark(2);   // [lead] the three D2H copies done (this is where the host waits for the layer)
         CK(DPCT_CHECK_ERROR(dpct::sync_barrier(d.ev, s)));
         // the shared expert while the host looks at the picks
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
@@ -13168,6 +13197,7 @@ struct Model::Impl {
               ms += now_ms() - tc; ++calls; exps += (long) ents.size();
               if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu lane calls: %ld, experts %ld, %.1f ms (%.3f ms a call, %.3f ms an expert)%c", calls, exps, ms, ms / (double) calls, ms / (double) exps, 10); }); }
               (void) 0; (void) ms; }
+            tmark(3);   // [lead] CPU lane done
             st.cpu_ms += now_ms() - tc;
             dump_sub_host("cpu_part", l.il, p0, T, h_part, (size_t) T * D * 4);
             /*
@@ -13198,6 +13228,7 @@ struct Model::Impl {
         operand memory, so you may need to call wait() on event return by memcpy
         API to ensure synchronization behavior.
         */
+        tmark(5);   // [lead] layer done
         CK(DPCT_CHECK_ERROR(s->memcpy(d.pre, d.f_pre, (size_t)T * 8 * 4)));
         if (phases && T == 1) {
             const double ph4 = now_ms();
