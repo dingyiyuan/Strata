@@ -1468,7 +1468,7 @@ struct Model::Impl {
     static void tmark(int b) {
         static const bool on = std::getenv("DS4_TLOG") != nullptr;
         if (!on) return;
-        static double t_last = 0, acc[8] = {};
+        static double t_last = 0, acc[16] = {};
         static long n = 0;
         static bool reg = false;
         if (!reg) {
@@ -1476,13 +1476,14 @@ struct Model::Impl {
             std::atexit([] {
                 const double d = n > 0 ? (double) n : 1.0;
                 std::fprintf(stderr,
-                             "tmark per layer (%ld): between %.2f | attention %.2f | routing %.2f | shared-gu %.2f | "
-                             "shared-down %.2f | gate-up-submit %.2f | rest %.2f ms\n",
-                             n, acc[0] / d, acc[1] / d, acc[4] / d, acc[6] / d, acc[7] / d, acc[2] / d, acc[3] / d);
+                             "tmark per layer (%ld): wait %.2f | boundary %.2f | qkv %.2f | comp+idx %.2f | sparse %.2f | tail %.2f | "
+                             "routing %.2f | shared %.2f | rest %.2f ms\n",
+                             n, acc[13] / d, acc[12] / d, acc[8] / d, acc[9] / d, acc[10] / d, acc[11] / d, acc[4] / d,
+                             acc[6] / d + acc[7] / d + acc[2] / d, acc[3] / d);
             });
         }
         const double t = now_ms();
-        if (t_last > 0.0 && b >= 0 && b < 8) acc[b] += t - t_last;
+        if (t_last > 0.0 && b >= 0 && b < 16) acc[b] += t - t_last;
         t_last = t;
         if (b == 5 || b == 3) ++n;   // [lead] the else-branch end, or the async window's end
     }
@@ -1556,6 +1557,8 @@ struct Model::Impl {
                 last.push_back({m.d, m.ev});
             }
         }
+        if (prof_window)   // [lead] a window run marks once a layer: count them before the marks are cleared
+            for (const ProfMark& m : prof_marks) if (m.stage == 0) ++st.prof_layers;
         for (const ProfMark& m : prof_marks) prof_pool[m.d->id].push_back(m.ev);
         prof_marks.clear();
         if (!prof_chunk) ++st.prof_tokens;
@@ -1580,6 +1583,14 @@ struct Model::Impl {
                     if (sn_[i_][0] != 0)
                         std::fprintf(stderr, " %s %.2f ms", sn_[i_], st.prof_ms[i_] / (double) st.prof_tokens);
                 std::fprintf(stderr, " | total %.2f ms/token\n", tot / (double) st.prof_tokens);
+                // [lead] a window run's marks are one set a layer: the table above divides them by the token count,
+                // so it reads ~40/tokens-per-round times too large.  This line divides by the layer count instead.
+                const int64_t nl = st.prof_layers > 0 ? st.prof_layers : 1;
+                std::fprintf(stderr, "ds4 prof window per LAYER (marks %lld):", (long long) st.prof_layers);
+                for (int i_ = 0; i_ < 14; ++i_)
+                    if (sn_[i_][0] != 0)
+                        std::fprintf(stderr, " %s %.2f ms", sn_[i_], st.prof_ms[i_] / (double) nl);
+                std::fprintf(stderr, " | total %.2f ms/layer\n", tot / (double) nl);
             }
             // [lead] the host's own time inside the layers, against the GPU's event total above: if the host is
             // close to the GPU's number the token is enqueue-bound (the GPU waits for launches), if it is far
@@ -10190,6 +10201,7 @@ struct Model::Impl {
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
+        tmark(11);   // [lead] attn tail (o_fin + wo) done
         prof_mark(d, 1);
         // the MoE
 #if defined(STRATA_METAL)
@@ -12567,6 +12579,7 @@ struct Model::Impl {
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
                      d.a_pre, d.a_post, d.a_comb, s);
 #endif
+        tmark(13);   // [lead] first submission of the layer done (the wait for the previous layer lands in 13)
         dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
@@ -12615,6 +12628,7 @@ struct Model::Impl {
         fk.dst_stride = HD;
         finish(d.kvr, T, HD, HD, fk, s);
         if (!l.mtp) ext_to_ring(d.ext, l.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
+        tmark(8);    // [lead] norms + q_a/kv done
         prof_mark(d, 11);   // [b1] attn norms + q/kv projections done
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
@@ -12801,6 +12815,7 @@ struct Model::Impl {
                 }
             }
             if (ng > 0) dump_sub(d, "latent", l.il, p0, ng, d.latent, (size_t) ng * HD * 4);
+            tmark(9);    // [lead] compressor + indexer done
             prof_mark(d, 12);   // [b1] compressor + indexer done
             dump_sub(d, "topk", l.il, p0, T, d.topk, (size_t) T * topk_stride() * 4);
             for (int t = 0; t < T; ++t) ar.nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][t] : 0;
@@ -12814,6 +12829,7 @@ struct Model::Impl {
         if (NHL > 0) {
             sparse_attn(d.q, d.ext, ckv, d.topk, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), d.o, s, ckv_fmt, 0, &d.attn_scr);
+            tmark(10);   // [lead] sparse attention done
             prof_mark(d, 13);   // [b1] sparse attention done
             dump_sub(d, "o", l.il, p0, T, d.o, (size_t) T * HQ * 4);
             Finish fo;
@@ -13007,6 +13023,7 @@ struct Model::Impl {
             tmark(3);   // [lead] moe down + post submitted
             CK(DPCT_CHECK_ERROR(s->memcpy(d.pre, d.f_pre, (size_t)T * 8 * 4)));
             prof_mark(d, 5);
+            tmark(12);   // [lead] layer boundary: the f_pre copy + the stage-5 mark
             return true;
         }
         if (nm > 1) {

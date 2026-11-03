@@ -88,8 +88,9 @@ struct Stats {
     int64_t swaps = 0;                // experts the cache moved into VRAM
     int64_t skipped = 0;              // routed experts STRATA_DS4_DISK_SKIP_W left out (light, not in RAM)
     int64_t ram_experts = 0, ram_moves = 0;   // CPU-lane experts read from the RAM tier; experts moved into it
-    double prof_ms[6] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
-    int64_t prof_tokens = 0;         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
+    double prof_ms[20] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
+    int64_t prof_tokens = 0;
+    int64_t prof_layers = 0;   // [lead] prof marks' stage-0 count (a window run's marks are per layer, not per token)         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
     // lookahead (decode windows of one): the picks of layers guessed a layer before (the next layer's gate on this
     // layer's FFN input), of them in the guess's top k / in all its guesses / in the guess two layers before; the picks
     // read from the files, of them prefetched early; experts prefetched early
@@ -106,7 +107,11 @@ struct Stats {
     int64_t drafts_offered = 0, drafts_accepted = 0, drafts_rounds = 0;
     // per draft position (the 1st .. 8th of a round): verified with all the drafts before it accepted, and accepted
     int64_t draft_reached[8] = {}, draft_kept[8] = {};
-    double draft_ms = 0.0, verify_ms = 0.0;   // the drafter's time, the verification windows' time
+    double draft_ms = 0.0, verify_ms = 0.0;
+    double spec_layer_ms = 0.0;   // [mtp-prof] the layers' time inside verification windows only
+    double win_wait_ms = 0.0;     // [mtp-prof] host ms spent waiting for the CPU lane in windows
+    long mv_calls = 0, mv_jobs = 0;   // [mtp-prof] dispatches and their jobs
+    double mv_ms = 0.0;               // [mtp-prof] host ms spent inside the dispatch
 };
 
 class Model {
