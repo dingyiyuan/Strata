@@ -678,3 +678,114 @@ if extra: c['env'].update(json.loads(extra))
 | | 132K 预填充 | **487.0 tok/s** ✅ |
 | 阶段二 冲刺 1000 上下 | 62K 预填充 | **957.2 tok/s**（距 1000 差 4.5%） |
 | | 132K 预填充 | 487.0 tok/s（需要再 2×，靶子是 attention 侧 173 s） |
+
+## 九、132K 的新瓶颈：compressor + indexer（82 s / 30%）诊断（2026-11-03 14:0x）
+
+两段式把专家阶段拿掉之后，132K 的第一瓶颈变成 `compressor + indexer`。下面是**已经确认的事实**与
+**还没测的部分**，分开写清楚。
+
+### 9.1 几何（来自模型 gguf，实测读取，不是猜）
+
+| 参数 | 值 |
+|---|---|
+| `indexer.head_count × key_length` | **32 × 128** |
+| `indexer.top_k` | 512 |
+| `compress_ratios` | 2 或 1（前 20 层 2，后 20 层 1） |
+| `index_source_layer_ids` | **[2, 8, 14, 20, 24, 28, 32, 36]** → **只有 8 层**有 indexer |
+| `candidate_block_size` / `candidate_topk_blocks` | 8 / 2048（即候选上限 **16,384 个位置**） |
+| 键的存储格式 | `kKvFp4p`：每 32 个值一个 UE8M0 scale，E2M1 码（**每行 68 B**，fp4） |
+
+### 9.2 内核结构（`ds4_kernels.dp.cpp:1216 index_score_kernel`）
+
+- grid = `(ceil(n/256), T)`，256 线程；每个 work-group = **一个 query t**，共享内存里放该 query 的
+  `heads*hd + heads = 4128` 个 float（16.5 KB）。
+- **每个 work-item = 一个上下文位置**，做 `32 heads × 128 dim = 4096` 次 MAC。
+- 内层：`for c(step 8) { 解 8 个 fp4 键值；for h in 0..32 { 从共享内存取 qh[8]；8 次 FMA } }`
+
+→ **每 1 次 FMA 伴随 1 次共享内存读**（`qs` 是广播读，但还是 1 条 load 指令）。这是算术强度上的先天不足：
+4096 次 FMA 需要 4096 次 SLM load，FMA 管道填不满。
+
+### 9.3 算一下它到底做了多少 FLOP（132K）
+
+候选裁剪在 `clen > 16,384` 时生效（`cand_blk=8 × cand_topk=2048`），所以每个 query 最多打 16,384 个位置：
+
+```
+132,068 queries × 16,384 candidates × 4,096 MAC = 8.9e12 MAC = 17.7 TFLOP   （每个 index layer）
+× 8 个 index layer                              = 142 TFLOP（下限，前提是候选裁剪全程生效）
+```
+
+实测这个阶段是 **82.1 s** → 隐含 **≈1.7 TFLOPS**。
+
+对比同一张卡上已经测到的数：
+
+| 内核 | 实测 TFLOPS |
+|---|---:|
+| 融合专家内核（F32 SIMT，被两段式替掉的那个） | 4.2 |
+| 两段式 oneMKL f16（XMX） | 33.9–51.8 |
+| **indexer（F32 SIMT，1 SLM load / FMA）** | **≈1.7** |
+
+**结论（推断，基于上面的下限算式 + 实测 82.1 s）**：indexer 是全引擎每 FLOP 最慢的内核，
+只有那个已经被判定为"慢"的融合专家内核的 40%、oneMKL f16 的 3–4%，而它现在是 132K 预填充的 30%。
+如果它能到融合内核的 4.2 TFLOPS，82 s → 34 s，132K 预填充 271 → 223 s（487 → 593 tok/s）。
+如果能到 20 TFLOPS，82 s → 7 s，132K → 196 s（677 tok/s）。
+
+### 9.4 为什么不能照搬专家的两段式（三个真实约束）
+
+1. **显存没有余量**：当前 `--vram-experts 1.0` 下只剩 **595 MiB**。score 矩阵是 `T × clen`，
+   而 `c.AI`（indexer 的 query slab）就是按 64 MB 预算算出来的：
+   `max(32, min(128, (64MB / ((max_context+64)*4)) / 32 * 32)) = 32 行`。
+   想吃张量核就得放大 slab（M 太小、调用次数太多），而放大 slab = 放大 score 矩阵 = 显存不够。
+2. **oneMKL 没有融合 epilogue**：`S = Σ_h relu(S_h)·w_h`，relu 是逐头的，必须先出 32 个分头结果再合并。
+   32 个 `clen × T` 中间矩阵的读写流量（每 slab 约 270 MB）会把收益全吃掉。
+3. **调用次数**：slab=32 时，132K 一个 prompt = `ceil(132068/32) × 32 heads × 8 layers ≈ 1.06M` 次小 GEMM。
+
+所以"换 GEMM"这条路在**当前显存预算下不成立**，除非先改 slab/显存策略。真正可行的是**把内核本身写快**：
+
+### 9.5 下一步（三条，按代价排）
+
+| # | 做法 | 预期 | 风险 |
+|---|---|---|---|
+| 1 | **q 进寄存器 + 一个 work-item 吃 P 个位置**（把"1 SLM load / FMA"降到 1/P） | 1.5–2.5×（→ 82 s 变 35–55 s） | 低：累加顺序不变，**理论上逐位一致** |
+| 2 | 键按 head 分块解到 f16 scratch，用 MKL 做 `[clen×128]×[128×T]`，relu 求和放进紧跟的 elementwise（分头不落地？见 9.4 第 2 条） | 3–5× | 中：多一次中间流量 |
+| 3 | 把 slab 预算从 64 MB 放大（需要腾显存，例如 `--vram-experts` 降到 0.9） | 未知 | 中 |
+
+### 9.6 还没测的（不要当成结论）
+
+- **阶段内部的拆分**（keys 的 wkv mv / finish / wproj gemv / index_score / block_max / topk 各占多少）。
+  9.3 那个 1.7 TFLOPS 是把整段 82 s 都记在 index_score 名下的**上界估计**，真实值只会更高。
+  要把这 5 个部分分开，需要给该阶段加子计时或写独立微基准——下一轮做。
+- **62K → 132K 增长 11.7× 而提示只长 2.1×** 这件事还没解释。候选裁剪生效后，每个 query 的成本应该
+  **封顶**（16,384 个位置），总量应该接近线性增长。多出来的约 2× 目前没有归因，不能排除
+  block_max / 候选列表这类按 `clen` 全量扫的配套 kernel。
+
+### 9.7 微基准实测（`index_score_bench`，2026-11-03 14:2x，Arc Pro B70）
+
+独立靶子：不加载模型、不起引擎，直接按引擎真实形状（T=16 queries、32 heads、hd=128、fp4 键 80 B/行、
+out 行步长 393,280）跑参考内核，外加一个「一个 work-item 吃 2 个位置」的原型。
+
+```
+device: Intel(R) Arc(TM) Pro B70 Graphics
+n         ref (1 位置/work-item)   P2 (2 位置/work-item)   加速
+          ms      GFLOP/s          ms      GFLOP/s
+ 4096     0.26     2044             0.32     1668           0.82x
+16384     0.98     2198             0.97     2209           1.01x
+66034     1.84     4695             1.87     4639           0.99x
+逐位校验：三档都是 0 处不同，max|err| = 0
+```
+
+三条结论：
+
+1. **内核真实吞吐 ≈ 2.2 TFLOPS**（n=16,384 是候选裁剪后的真实单 query 成本）。
+   对照：F32 SIMT 峰值约 19.6 TFLOPS（512 EU × 8 lane × 2 FMA × 2.4 GHz）→ **只用到 11%**；
+   融合专家内核 4.2、oneMKL f16 33.9–51.8。
+2. **「q 进寄存器 / 一 work-item 吃多位置」这条不成立**：P2 是 0.82–1.01×，等于没动，
+   所以内核**不是共享内存带宽受限**（我原来的假设错了，这是负结果）。它同时是逐位相等的，
+   所以如果哪天要采纳，正确性上没有风险。
+3. **代价模型被整机数据验证了**：按候选上限算，132K 每个 index layer 是
+   `132,068 queries × 16,384 × 4,096 MAC = 8.86e12 MAC`；2.2 TFLOPS → **8.0 s/layer × 8 layer = 64 s**。
+   实测该阶段 82.1 s → **index_score 约占 64 s（78%）**，其余 18 s 是 wkv mv / finish / wproj / block_max / topk。
+   （这条把 9.3 那个 1.7 TFLOPS 的粗略估计换成了实测值 2.2 TFLOPS 和明确的 64 s。）
+
+所以下一步要动的不是「把 FMA 写得更紧」，而是要么**减少每个 query 要打的位置数**
+（`candidate_topk_blocks=2048 × block=8 = 16,384`，而 `index_top_k` 只要 512，等于 32 倍过采样），
+要么**换计算单元**（张量核，受 9.4 那三个约束）。两者都不是几行代码的事，留到下一轮。
