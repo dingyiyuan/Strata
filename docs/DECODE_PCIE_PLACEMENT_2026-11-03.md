@@ -208,3 +208,14 @@
 剩下真正没试过的只有一件事：**每层 m=1 的瘦 GEMM 效率**（短上下文 36 ms/token 里 attn proj 6.8 + attn tail 6.5
 + routing/shared 5.7 + experts 5.5 + down/post 5.0），要么融合派发、要么换 tiling；这是唯一还可能 2× 的地方，
 但必须动内核。
+
+### 9.1 生产端复核（20:57，真实 62K 请求走 8160）
+
+```
+prompt 62289 tokens = 0 reused + 62289 read in 63925 ms (974.4 tok/s), 32 generated in 2551 ms (12.54 tok/s)
+prompt 62338 tokens = 62321 reused + 17 read in 492 ms (34.6 tok/s), 15 generated in 877 ms (17.10 tok/s)
+```
+
+引擎命令行确认带 `--expert-profile /data/models/dsv41-iq2xxs-pack-real/profile.bin`；预填充 974 tok/s 与基线一致，
+解码 12.54（首轮冷）/17.10（续轮）与 A/B 的 12.5/17.8 同档。**上线无回归。**
+
