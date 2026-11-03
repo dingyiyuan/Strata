@@ -49,3 +49,37 @@ DeepInfer 不是固定 5 窗：`seqlens_q[i] = 1 + 本轮验证的 draft 数`，
 - 真正值得做的是 vLLM 建议的第一条：**压每层的提交次数**。它同时改善单 token 解码（主机 32 ms ≈ GPU 计算 32 ms，
   §12）和窗口路径（每层 7 ms 主机时间，§26–27），是唯一对两条路都有效的杠杆。
 - 若将来做多并发（>16 请求），MTP + 变长窗才有意义；那时再按 DeepInfer 的形态实现。
+
+---
+
+## 5. SGLang 补充（commit `7b88f09`，2026-11-03）
+
+1. **verify 窗口 = 一个 extend 批，不是 k+1 次 decode**：每请求固定 k+1 行平铺，`qo_indptr = arange(step=k+1)`，
+   KV 侧 `seq_lens += k+1`，方法名就叫 `generate_attn_arg_prefill`（`speculative/eagle_info.py:91-121`）——
+   dense 层一次 GEMM 吃 k+1 行。**XPU 后端在 topk==1 时不传任何 mask**：`cu_seqlens_q=arange(step=N)`、
+   `cache_seqlens=seq_len+N`，纯因果（`layers/attention/xpu_backend.py:487-511`）。我们是链式 100% 接受，
+   完全可以走这条无 mask 路径；现在 0.9 → 1.6 ms/层/token 说明**窗口内 KV 没有复用**。
+2. 窗口也吃 CUDA graph：`capture_forward_mode=ForwardMode.TARGET_VERIFY`、宽度固定 `captured_req_width=k+1`
+   （`model_executor/runner/decode_cuda_graph_runner.py:364-380`）。对应我们 40 层 × ~20 kernel 的 800 次提交。
+3. accept/sampling 全 device：greedy 下整窗 argmax + 一个 `verify_tree_greedy` 原地写 predicts/accept_index
+   （`kernels/ops/speculative/tree.py:37-60`），结果一块 buffer 一次 broadcast。
+4. MoE 薄 M：`M<=E` 时 BLOCK_M=16/N=32/G=1（`fused_moe_triton_config.py:246-259`）；**单 token M=6 与窗口 M=36
+   都 ≤384 → 配置不变**，所以「MoE 每 token 贵 2×」不是配置问题，得先量每 token 的 expert 权重字节 + padded rows。
+
+## 6. 于是可以提前把 MTP 的收益上界算死
+
+SGLang 的算术 + 我们的实测，两边一致：**能摊薄的只有「每轮读一次」的权重**（dense / shared expert / lm_head）；
+routed expert 的流量本质上是 per-token（6 token 窗最多触达 36 个 expert，对 6 个单 token 的 6× 正好抵消 6× token）。
+
+按 T=1 实测阶段表（39.45 ms/token）推窗口的理论下限（假设窗口路径与 T=1 一样高效、且 attention 走 extend 批）：
+
+| 项 | T=1 实测 | MTP 窗口的理论下限 |
+|---|---:|---:|
+| 注意力（KV 与权重都摊薄） | 15.9 ms/token | **~2.7 ms/token** |
+| routing + shared expert（权重读一次） | 6.2 | ~1.0 |
+| routed experts（摊不了） | 9.3 | **9.3** |
+| CPU 车道等待 | 8.0 | ~6 |
+| 合计 | 39.4 | **~19 ms/token ≈ 52 tok/s** |
+
+**上界 ≈ 50 tok/s，前提是窗口路径的注意力真的走 extend 批（KV 复用）且主机侧不再串行。**
+我们现在是 48 ms/token（19 tok/s），离这个下限还差 2.5×，差的正是「窗口路径每个 token 比 T=1 贵 1.8–2×」。
