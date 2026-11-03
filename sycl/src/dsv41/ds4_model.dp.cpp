@@ -1476,9 +1476,9 @@ struct Model::Impl {
             std::atexit([] {
                 const double d = n > 0 ? (double) n : 1.0;
                 std::fprintf(stderr,
-                             "tmark per layer (%ld): attn->route %.2f  route->shared %.2f  shared->gateup %.2f  "
-                             "gateup->down %.2f  down->layer-end %.2f  (other b0 %.2f b3 %.2f) ms\n",
-                             n, acc[1] / d, acc[6] / d, acc[7] / d, acc[2] / d, acc[3] / d, acc[0] / d, acc[4] / d);
+                             "tmark per layer (%ld): between %.2f | attention %.2f | routing %.2f | shared-gu %.2f | "
+                             "shared-down %.2f | gate-up-submit %.2f | rest %.2f ms\n",
+                             n, acc[0] / d, acc[1] / d, acc[4] / d, acc[6] / d, acc[7] / d, acc[2] / d, acc[3] / d);
             });
         }
         const double t = now_ms();
@@ -9890,6 +9890,7 @@ struct Model::Impl {
         */
         dpct::select_device(d.id);
         dpct::queue_ptr s = d.st;
+        tmark(0);   // [lead] layer start
         prof_mark(d, 0);
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
@@ -12852,6 +12853,7 @@ struct Model::Impl {
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
+        tmark(1);   // [lead] attention done
         dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         if (wp.async) {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
@@ -12872,6 +12874,7 @@ struct Model::Impl {
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
             }
+            tmark(4);   // [lead] routing published (lookahead + gate + publish done)
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
