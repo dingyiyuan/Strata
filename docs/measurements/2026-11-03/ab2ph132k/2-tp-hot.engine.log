@@ -1,0 +1,22 @@
+ds4 slots: saved a 132072-token conversation (0.13 GB in RAM in 0.1 s); 1 in RAM, 25 in /data/strata-new/ds4-slots
+ds4: 5 prompt chunks: every launch is waited on before the next is submitted (a workaround for the nc >= 3 stall; DS4_PROMPT_SYNC=0 turns it off)
+ds4 prompt GPU time, 132068 tokens: attention 3758 ms, routing + shared expert 2413 ms, experts 45109 ms (with the waits for streamed ones), between layers 291 ms
+ds4 prof  between layers                         291.5 ms   0.1%
+ds4 prof  attn rest (q_b, wo_a/b, hc_post)      3757.6 ms   1.4%
+ds4 prof  shared expert                         2412.9 ms   0.9%
+ds4 prof  experts (incl waits)                 45108.6 ms  16.7%
+ds4 prof  engram                               31751.2 ms  11.8%
+ds4 prof  attn mHC (mix/split/norm)             1960.1 ms   0.7%
+ds4 prof  attn projections                       616.4 ms   0.2%
+ds4 prof  compressor + indexer                 82073.4 ms  30.4%
+ds4 prof  q_b + rope                           41126.8 ms  15.3%
+ds4 prof  sparse attention                     50209.4 ms  18.6%
+ds4 prof  ffn mHC + router + sort              10341.6 ms   3.8%
+ds4 prof  expert kernels type IQ2_XXS  gate+up    6025.6 ms  calls   278  experts  12070 (499.2 us each, 43.4 a call)  rows/expert  329.2  ~ 31.1 TFLOPS
+ds4 prof  expert kernels type IQ2_XXS  down       2190.2 ms  calls   201  experts   8492 (257.9 us each, 42.2 a call)  rows/expert  373.7  ~ 34.2 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   gate+up    1692.8 ms  calls   119  experts   4932 (343.2 us each, 41.4 a call)  rows/expert  322.3  ~ 44.3 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   down         80.3 ms  calls    19  experts    879 (91.3 us each, 46.3 a call)  rows/expert    4.4  ~  1.1 TFLOPS
+ds4 prof  expert kernels type IQ1_M    gate+up   12333.4 ms  calls   601  experts  25557 (482.6 us each, 42.5 a call)  rows/expert  403.2  ~ 39.4 TFLOPS
+ds4 prof  expert kernels type IQ1_M    down       6595.6 ms  calls   778  experts  33188 (198.7 us each, 42.7 a call)  rows/expert  382.4  ~ 45.4 TFLOPS
+ds4 prof  expert kernels total 28917.8 ms
+maya ds4 serve: prompt 132068 tokens = 0 reused + 132068 read in 271159 ms (487.0 tok/s), 4 generated in 342 ms (11.68 tok/s); CPU lane 0.0% of the experts

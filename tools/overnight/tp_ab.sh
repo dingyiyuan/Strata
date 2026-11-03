@@ -41,7 +41,12 @@ set_cfg () {   # $1 = exe, $2 = 额外环境变量（JSON 片段，可为空）
 import json,sys
 cfg=sys.argv[1]; exe=sys.argv[2]; extra=sys.argv[3]
 c=json.load(open(cfg)); c['exe']=exe
-c['env'].pop('STRATA_DS4_TC',None); c['env'].pop('STRATA_DS4_NO_TC',None); c['env'].pop('STRATA_DS4_TC_MINROWS',None)
+# 11-03 的教训：这里只 pop 了 TC 那三个开关，**没 pop DS4_EXP_2PHASE**，
+# 于是反序跑的 "base" 腿继承了上一腿的两段式开关 —— 两条腿都在跑两段式，
+# 报出来的"两段式没收益"是假的。任何 A/B 开关都必须在这里逐个清掉。
+for k in ('STRATA_DS4_TC','STRATA_DS4_NO_TC','STRATA_DS4_TC_MINROWS','STRATA_DS4_TC_ONLY',
+          'DS4_EXP_2PHASE','DS4_EXP_2PHASE_MINROWS','DS4_EXP_2PHASE_DUP','DS4_IQ_RM128'):
+    c['env'].pop(k,None)
 if extra: c['env'].update(json.loads(extra))
 json.dump(c,open(cfg,'w'),indent=2,ensure_ascii=False)
 PY
@@ -98,8 +103,14 @@ PY
   grep -E "prompt [0-9]+ tokens|tok/s|experts|TFLOPS|gate/up|down" "$OUT/$tag.engine.log" | tail -12
 }
 
-run_one base '{"STRATA_DS4_NO_TC":"1"}'
-run_one tp   '{"STRATA_DS4_NO_TC":"1","DS4_EXP_2PHASE":"1"}'
+# REVERSE=1 时先跑两段式再跑融合：排除"先跑的那个受冷缓存拖累"这个混杂因素
+if [ "${TP_AB_REVERSE:-0}" = "1" ]; then
+  run_one tp_first '{"STRATA_DS4_NO_TC":"1","DS4_EXP_2PHASE":"1"}'
+  run_one base     '{"STRATA_DS4_NO_TC":"1"}'
+else
+  run_one base '{"STRATA_DS4_NO_TC":"1"}'
+  run_one tp   '{"STRATA_DS4_NO_TC":"1","DS4_EXP_2PHASE":"1"}'
+fi
 
 echo
 echo "================ 对照 ================"

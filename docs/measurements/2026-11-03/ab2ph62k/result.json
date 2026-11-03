@@ -1,0 +1,119 @@
+[
+ {
+  "tag": "1-base-warm",
+  "nonce": 82133640,
+  "wall_s": 181.4,
+  "prompt_tokens": 62289,
+  "reused": 62289,
+  "prefill_ms": 165971,
+  "prefill_tok_s": 375.3,
+  "experts_total_ms": 111975.9,
+  "by_type": [
+   [
+    "IQ2_XXS",
+    "down",
+    "5028.5"
+   ],
+   [
+    "IQ2_XS",
+    "down",
+    "44.8"
+   ],
+   [
+    "IQ1_M",
+    "down",
+    "23220.8"
+   ]
+  ],
+  "two_phase": []
+ },
+ {
+  "tag": "1-base-hot",
+  "nonce": 82315514,
+  "wall_s": 166.0,
+  "prompt_tokens": 62289,
+  "reused": 62289,
+  "prefill_ms": 165433,
+  "prefill_tok_s": 376.5,
+  "experts_total_ms": 111673.7,
+  "by_type": [
+   [
+    "IQ2_XXS",
+    "down",
+    "4917.7"
+   ],
+   [
+    "IQ2_XS",
+    "down",
+    "39.7"
+   ],
+   [
+    "IQ1_M",
+    "down",
+    "23144.7"
+   ]
+  ],
+  "two_phase": []
+ },
+ {
+  "tag": "2-tp-warm",
+  "nonce": 82488297,
+  "wall_s": 79.9,
+  "prompt_tokens": 62289,
+  "reused": 62289,
+  "prefill_ms": 65978,
+  "prefill_tok_s": 944.1,
+  "experts_total_ms": 12389.0,
+  "by_type": [
+   [
+    "IQ2_XXS",
+    "down",
+    "924.1"
+   ],
+   [
+    "IQ2_XS",
+    "down",
+    "40.6"
+   ],
+   [
+    "IQ1_M",
+    "down",
+    "2810.6"
+   ]
+  ],
+  "two_phase": [
+   "down:ACTIVE",
+   "down:BELOW-MINROWS",
+   "gate/up:ACTIVE",
+   "gate/up:BELOW-MINROWS"
+  ]
+ },
+ {
+  "tag": "2-tp-hot",
+  "nonce": 82568728,
+  "wall_s": 65.7,
+  "prompt_tokens": 62289,
+  "reused": 62289,
+  "prefill_ms": 65077,
+  "prefill_tok_s": 957.2,
+  "experts_total_ms": 12179.0,
+  "by_type": [
+   [
+    "IQ2_XXS",
+    "down",
+    "912.7"
+   ],
+   [
+    "IQ2_XS",
+    "down",
+    "39.1"
+   ],
+   [
+    "IQ1_M",
+    "down",
+    "2729.5"
+   ]
+  ],
+  "two_phase": []
+ }
+]

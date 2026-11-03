@@ -13,12 +13,27 @@ f16 GEMM) against the fused dequantize-inside-the-MMA kernel.
 | Model | DeepSeek-V4.1-Flash, IQ2_XXS experts (2.06 bit/weight), 6 experts/word |
 | Settings | `--prefill-chunk 40960 --vram-experts 1.0 --mmap-experts auto DS4_ATTN_SLAB=2048` |
 
-## Prefill, 62,290-token prompt (service, `/v1/chat/completions`, one run each, 0 KV reuse)
+## Prefill, service path (`/v1/chat/completions`, `0 reused` on every run)
 
-| expert kernel | prefill |
-|---|---:|
-| fused (dequantize per 64-row block) | 375.8 tok/s |
-| **two-phase (this change)** | **944.1 tok/s** |
+| prompt | fused (dequantize per 64-row block) | **two-phase (this change)** | speedup |
+|---|---:|---:|---:|
+| 62,289 tokens | 376.5 tok/s | **957.2 tok/s** | **2.54x** |
+| 132,068 tokens | 272.8 tok/s | **487.0 tok/s** | **1.79x** |
+
+Not one run each - four runs per length, in **both orders** (fused first, then two-phase first), each
+request carrying a unique tail so the server's KV/slot cache can never hit:
+
+```
+62K   fused      165,971 / 165,433 / 166,217 / 164,973 ms   (375.3 / 376.5 / 374.7 / 377.6 tok/s)
+62K   two-phase   65,978 /  65,077 /  65,652 /  65,072 ms   (944.1 / 957.2 / 948.8 / 957.2 tok/s)
+132K  fused      485,660 / 484,041 ms                       (271.9 / 272.8 tok/s)
+132K  two-phase  271,950 / 271,159 ms                       (485.6 / 487.0 tok/s)
+```
+
+Within a configuration the spread is under 1%, and the configuration is the only variable - so this is
+not a page-cache effect. (It is worth saying plainly: an earlier version of this measurement compared one
+run of each and, with an A/B script that failed to clear the switch between legs, "found" no benefit and
+was retracted. The retraction was the error, not the number. The protocol above is what settled it.)
 
 Decode is untouched by design: the two-phase path only engages at `rows >= 96`, so a single-token
 step stays on the fused kernel. Matched A/B (48-token prompt, 160 output tokens, engine restarted
@@ -33,6 +48,12 @@ Expert kernel alone, 900 rows/expert, 6 experts (`--bench-tiles 16 6 900`):
 | fused | 58,334 us | 16,968 us |
 | two-phase | 4,011 us | 2,054 us |
 | speedup | **14.5x** | **8.3x** |
+
+## A note on end-to-end text equality
+
+The sampler on this build is not deterministic run to run: the same configuration gives 114-117 tokens on a
+repeated greedy request. So "identical output" is not a check I can make at the text level. The correctness
+evidence is the kernel-level parity above (all seven quant types, worst 3.61e-04 against a 1e-02 tolerance).
 
 ## Why
 

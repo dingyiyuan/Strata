@@ -1,0 +1,36 @@
+[strata] 2026-11-03 13:38:29 engine started: /data/strata-new/build-sycl-jit/strata-dsv41 --serve --pack /data/models/dsv41-iq2xxs-pack-real --max-context 393216 --gpus 0 --experts 6 --threads on --prefill-chunk 40960 --mmap-experts auto --vram-experts 1.0 --ssd-cache 0 --dspark off --vision off --window 16
+ds4: tensor parallel 2 -> 1: the experts' 256-value blocks split n_ff 2304 no other way (each GPU its own layers)
+ds4: experts per word: 6 (full quality)
+ds4: the expert ring: 208 slots x 10229760 bytes (2029 MB) in VRAM
+ds4: the experts VRAM leaves over (~117.8 GB) are read in place from the model's files (--mmap-experts off copies them into RAM) (185.8 GB of RAM free to keep them: the most-routed 117.8 GB read ahead; prompts in chunks of 32768)
+ds4: prompt path: the chunked pass from 96 tokens, windows of 16 below
+ds4: CUDA0 layers [0, 39] + head: weights 6.20 GB, experts 14.23 GB (1616 of 15360 in VRAM), caches 0.36 GB, 595 MiB free
+ds4: 13744 routed experts on the CPU lane (118.2 GB, in place in the model's files), 24 threads
+maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; SAVE <path>; RESTORE <path>; STOP, QUIT
+ds4 slots: folder /data/strata-new/ds4-slots: 25 conversation(s) kept from earlier runs (2.11 GB)
+ds4: 5 prompt chunks: every launch is waited on before the next is submitted (a workaround for the nc >= 3 stall; DS4_PROMPT_SYNC=0 turns it off)
+ds4: a prompt run's device workers are given 180000 ms without progress before the run is failed (DS4_CHUNK_WAIT_MS / DS4_WAIT_S; 0: no bound)
+two-phase gate/up:ACTIVE: rows=1475 n_exp=94 K=5120 N=2304 dup=1
+two-phase down:ACTIVE: rows=1475 n_exp=94 K=2304 N=5120 dup=1
+two-phase gate/up:BELOW-MINROWS: max_rows=56 < 96 --- decode-sized set, stays fused
+two-phase down:BELOW-MINROWS: max_rows=56 < 96 --- decode-sized set, stays fused
+ds4 prompt GPU time, 132068 tokens: attention 3704 ms, routing + shared expert 2402 ms, experts 46067 ms (with the waits for streamed ones), between layers 379 ms
+ds4 prof  between layers                         379.1 ms   0.1%
+ds4 prof  attn rest (q_b, wo_a/b, hc_post)      3704.0 ms   1.4%
+ds4 prof  shared expert                         2401.5 ms   0.9%
+ds4 prof  experts (incl waits)                 46067.3 ms  17.1%
+ds4 prof  engram                               32418.5 ms  12.0%
+ds4 prof  attn mHC (mix/split/norm)             1961.6 ms   0.7%
+ds4 prof  attn projections                       636.6 ms   0.2%
+ds4 prof  compressor + indexer                 80928.9 ms  30.0%
+ds4 prof  q_b + rope                           40959.3 ms  15.2%
+ds4 prof  sparse attention                     50248.0 ms  18.6%
+ds4 prof  ffn mHC + router + sort              10322.3 ms   3.8%
+ds4 prof  expert kernels type IQ2_XXS  gate+up    6147.5 ms  calls   327  experts  12078 (509.0 us each, 36.9 a call)  rows/expert  329.0  ~ 30.5 TFLOPS
+ds4 prof  expert kernels type IQ2_XXS  down       2220.0 ms  calls   237  experts   8500 (261.2 us each, 35.9 a call)  rows/expert  373.3  ~ 33.7 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   gate+up    1736.4 ms  calls   134  experts   4941 (351.4 us each, 36.9 a call)  rows/expert  321.7  ~ 43.2 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   down        103.3 ms  calls    20  experts    869 (118.9 us each, 43.5 a call)  rows/expert    4.4  ~  0.9 TFLOPS
+ds4 prof  expert kernels type IQ1_M    gate+up   12605.6 ms  calls   692  experts  25550 (493.4 us each, 36.9 a call)  rows/expert  403.3  ~ 38.6 TFLOPS
+ds4 prof  expert kernels type IQ1_M    down       6663.0 ms  calls   896  experts  33200 (200.7 us each, 37.1 a call)  rows/expert  382.2  ~ 44.9 TFLOPS
+ds4 prof  expert kernels total 29475.8 ms
+maya ds4 serve: prompt 132068 tokens = 0 reused + 132068 read in 271950 ms (485.6 tok/s), 4 generated in 715 ms (5.59 tok/s); CPU lane 0.0% of the experts

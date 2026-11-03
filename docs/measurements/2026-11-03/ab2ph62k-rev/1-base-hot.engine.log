@@ -1,0 +1,21 @@
+ds4 slots: saved a 62293-token conversation (0.07 GB in RAM in 0.1 s); 1 in RAM, 33 in /data/strata-new/ds4-slots
+ds4 prompt GPU time, 62289 tokens: attention 570 ms, routing + shared expert 696 ms, experts 119175 ms (with the waits for streamed ones), between layers 17 ms
+ds4 prof  between layers                          17.3 ms   0.0%
+ds4 prof  attn rest (q_b, wo_a/b, hc_post)       570.1 ms   0.3%
+ds4 prof  shared expert                          696.3 ms   0.4%
+ds4 prof  experts (incl waits)                119174.8 ms  72.9%
+ds4 prof  engram                                1576.4 ms   1.0%
+ds4 prof  attn mHC (mix/split/norm)              748.0 ms   0.5%
+ds4 prof  attn projections                       172.5 ms   0.1%
+ds4 prof  compressor + indexer                  6976.1 ms   4.3%
+ds4 prof  q_b + rope                            5763.0 ms   3.5%
+ds4 prof  sparse attention                     23426.4 ms  14.3%
+ds4 prof  ffn mHC + router + sort               4371.8 ms   2.7%
+ds4 prof  expert kernels type IQ2_XXS  gate+up   21065.4 ms  calls   162  experts   6404 (3289.4 us each, 39.5 a call)  rows/expert  293.6  ~  4.2 TFLOPS
+ds4 prof  expert kernels type IQ2_XXS  down       4922.5 ms  calls   106  experts   3911 (1258.6 us each, 36.9 a call)  rows/expert  383.2  ~  7.2 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   gate+up    7871.7 ms  calls    70  experts   2656 (2963.7 us each, 37.9 a call)  rows/expert  283.2  ~  4.5 TFLOPS
+ds4 prof  expert kernels type IQ2_XS   down         39.4 ms  calls    24  experts    899 (43.8 us each, 37.5 a call)  rows/expert    4.3  ~  2.3 TFLOPS
+ds4 prof  expert kernels type IQ1_M    gate+up   54508.4 ms  calls   283  experts  10630 (5127.8 us each, 37.6 a call)  rows/expert  457.3  ~  4.2 TFLOPS
+ds4 prof  expert kernels type IQ1_M    down      23126.5 ms  calls   385  experts  14880 (1554.2 us each, 38.6 a call)  rows/expert  402.6  ~  6.1 TFLOPS
+ds4 prof  expert kernels total 111533.8 ms
+maya ds4 serve: prompt 62289 tokens = 0 reused + 62289 read in 164973 ms (377.6 tok/s), 4 generated in 308 ms (12.99 tok/s); CPU lane 0.0% of the experts
