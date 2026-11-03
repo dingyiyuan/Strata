@@ -1443,7 +1443,7 @@ struct Model::Impl {
     // DS4_PROF stages of the chunked prompt (finer ones than the decode's 0..5): 0 between layers, 1 attention rest (wq_b, wo,
     // hc_post), 2 router-side tail (shared expert), 3 experts (+ waits), 4 Engram, 5 attn mHC (mix, split, norm), 6 attention
     // projections (wq_a, wkv, compressor), 7 compressor + indexer, 8 q_b + rope, 9 sparse attention, 10 ffn mHC + router + sort
-    double cprof_ms[16] = {};
+    double cprof_ms[24] = {};
     // DS4_PROF: the experts' kernels alone, by type (events around the gate/up and down calls of run_set)
     struct EkMark {
         dpct::event_ptr e0, e1, e2;
@@ -1537,6 +1537,29 @@ struct Model::Impl {
         for (const ProfMark& m : prof_marks) prof_pool[m.d->id].push_back(m.ev);
         prof_marks.clear();
         if (!prof_chunk) ++st.prof_tokens;
+        if (!prof_chunk && st.prof_tokens % 64 == 0) {
+            static long long last_w = 0; static long long last_t = 0;
+            const long long nw = g_wait_seq_calls, nt2 = st.prof_tokens;
+            std::fprintf(stderr, "ds4 cpu-lane: %.2f ms/token of lane compute vs wait %.2f ms\n",
+                         st.cpu_ms / (double) (st.prof_tokens ? st.prof_tokens : 1),
+                         st.prof_ms[4] / (double) (st.prof_tokens ? st.prof_tokens : 1));
+            std::fprintf(stderr, "ds4 waits: %.2f device waits/token (delta %lld over %lld tokens)\n",
+                         nt2 > last_t ? (double) (nw - last_w) / (double) (nt2 - last_t) : 0.0, nw - last_w, nt2 - last_t);
+            last_w = nw; last_t = nt2;   // [port] the decode stage table the CUDA build printed
+            static const char* sn_[20] = {"between layers", "attn tail (o_fin+wo)", "routing+shared", "experts gate/up",
+                                          "cpu-lane wait", "down+post", "", "", "", "", "",
+                                          "attn proj (norm+q_a/kv)", "compressor+indexer", "sparse attn", "", "",
+                                          "", "", "", ""};
+            double tot = 0;
+            for (double v : st.prof_ms) tot += v;
+            if (tot > 0) {
+                std::fprintf(stderr, "ds4 prof decode per token (avg of %lld):", (long long) st.prof_tokens);
+                for (int i_ = 0; i_ < 14; ++i_)
+                    if (sn_[i_][0] != 0)
+                        std::fprintf(stderr, " %s %.2f ms", sn_[i_], st.prof_ms[i_] / (double) st.prof_tokens);
+                std::fprintf(stderr, " | total %.2f ms/token\n", tot / (double) st.prof_tokens);
+            }
+        }
     }
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
         std::vector<float> v((size_t) T * g.hc * g.dim);
@@ -3829,7 +3852,17 @@ struct Model::Impl {
                 }
             }
             // (the indexer's slab: its scores rows are the context wide - about 64 MB of them)
-            c.AI = std::max(32, std::min(128, (int) (((size_t) 64 << 20) / (((size_t) o.max_context + 64) * 4)) / 32 * 32));
+            // [b4] the indexer's query slab.  This was a hardcoded 64 MB budget, which at max_context 393216
+            // works out to 32 queries a slab - and every slab pays one wq_b GEMM with only 32 rows (0.4 TFLOPS,
+            // 12.2% of a 132K prefill) plus one index_score launch.  DS4_IX_SLAB_MB raises it (default 64 =
+            // the old behaviour).  128 queries a slab costs 128 * (max_context+64) * 4 bytes of scores.
+            {
+                static const int mb = [] {
+                    const char* e = std::getenv("DS4_IX_SLAB_MB");
+                    return e != nullptr ? std::max(8, std::atoi(e)) : 64;
+                }();
+                c.AI = std::max(32, std::min(128, (int) (((size_t) mb << 20) / (((size_t) o.max_context + 64) * 4)) / 32 * 32));
+            }
             c.w16_elems = (size_t) 8 << 20;
             bool has_eg = false, has_first = false;
             size_t stride = 0;
@@ -5405,6 +5438,56 @@ struct Model::Impl {
             for (const Layer& l : L)
                 if (l.grp == (int) gi && !l.mtp && !l.cpu_only) want += (double) ucount(l) * l.n_exp;
             const double frac = want > 0 ? std::min(1.0, std::max(0.0, budget_t) / want) : 0.0;
+            // DS4_HEAT_BUDGET=1: 每层的槽位按 profile 的边际命中分配（可分背包贪心），而不是每层同一个比例。
+            // 集中度高的层（边际专家已经冷了）被削，分散的层（边际专家还热）被加 —— 同样的槽位覆盖更多命中。
+            static const bool heat_budget = [] {
+                const char* v = std::getenv("DS4_HEAT_BUDGET");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (heat_budget) {
+                std::vector<Layer*> cand;
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && !l.cpu_only) { l.n_vram = 0; cand.push_back(&l); }
+                std::vector<std::vector<double>> gain(cand.size());
+                for (size_t i = 0; i < cand.size(); ++i) {
+                    const Layer& l = *cand[i];
+                    gain[i].assign((size_t) l.n_exp, 1.0);   // (no profile: uniform, the old behaviour)
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        const size_t idx = (size_t) l.il * (size_t) l.n_exp + (size_t) e;
+                        if (idx < prof.size()) gain[i][(size_t) e] = (double) prof[idx] + 1.0;
+                    }
+                    std::sort(gain[i].begin(), gain[i].end(), std::greater<double>());
+                }
+                double left = budget_t;
+                while (left > 0) {
+                    int best = -1;
+                    double bestr = 0.0;
+                    for (size_t i = 0; i < cand.size(); ++i) {
+                        Layer& l = *cand[i];
+                        if (l.n_vram >= l.n_exp) continue;
+                        const double cost = (double) ucount(l);
+                        if (cost > left) continue;
+                        const double r = gain[i][(size_t) l.n_vram] / cost;
+                        if (r > bestr) { bestr = r; best = (int) i; }
+                    }
+                    if (best < 0) break;
+                    Layer& l = *cand[best];
+                    l.n_vram += 1;
+                    left -= (double) ucount(l);
+                }
+                if (o.verbose) {
+                    int lo = 0, hi = 0;
+                    for (size_t i = 0; i < cand.size(); ++i)
+                        (cand[i]->il < 20 ? lo : hi) += cand[i]->n_vram;
+                    std::fprintf(stderr, "ds4: heat budget: %d slots (L0-19 %d, L20-39 %d) of %d experts\n",
+                                 lo + hi, lo, hi, (int) (cand.size() * 384));
+                }
+                double used_h = 0;
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp) used_h += (double) ucount(l) * l.n_vram;
+                std::fprintf(stderr, "ds4: heat budget used %.2f GB of %.2f GB\n", used_h / 1e9, budget / 1e9);
+                goto heat_done;
+            }
             for (Layer& l : L) {
                 if (l.grp != (int) gi || l.mtp) continue;
                 if (l.cpu_only) {   // (its type has no device kernel: the CPU lane reads every expert of it)
@@ -5415,6 +5498,7 @@ struct Model::Impl {
                 // never more than fits: the floor of each layer's share can still round up the total
                 while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
             }
+        heat_done:
             double used = 0;
             for (Layer& l : L)
                 if (l.grp == (int) gi) used += (double) ucount(l) * l.n_vram;
@@ -8651,6 +8735,26 @@ struct Model::Impl {
             decay_tokens = 0;
             for (Layer& l : L)
                 for (float& h : l.heat) h *= c_decay;
+                // DS4_HEAT_DUMP=<path>: 运行中定期导出热度（析构不一定被调用：服务用 SIGINT 停的是 Python 包装器）
+                if (const char* hf = std::getenv("DS4_HEAT_DUMP")) {
+                    static long dump_tick = 0;
+                    if (++dump_tick % 32 == 0) {
+                        std::FILE* fp = std::fopen(hf, "wb");
+                        if (fp != nullptr) {
+                            uint64_t hn = 0;
+                            for (const Layer& l : L) {
+                                std::vector<uint32_t> row((size_t) l.n_exp, 0u);
+                                for (int e = 0; e < l.n_exp && (size_t) e < l.heat.size(); ++e) {
+                                    const double v = (double) l.heat[(size_t) e] * 1000.0;
+                                    row[(size_t) e] = v > 0 ? (uint32_t) std::llround(v) : 0u;
+                                }
+                                std::fwrite(row.data(), sizeof(uint32_t), row.size(), fp);
+                                hn += row.size();
+                            }
+                            std::fclose(fp);
+                        }
+                    }
+                }
         }
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
@@ -9034,10 +9138,16 @@ struct Model::Impl {
     }
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
+    // [mtp-prof] dispatch totals (the print in verify() reads them)
+    inline static long g_mv_calls = 0, g_mv_jobs = 0; inline static int64_t g_mv_ns = 0;
     static bool mv_any(const x3::MvJob *j, int n, dpct::queue_ptr s) {
+        // [mtp-prof] how many dispatches a window issues and what they cost the host
+        const int64_t t0 = now_ns();
         bool g = false;
         for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? gg::mv(j, n, s) : x3::mv(j, n, s);
+        const bool ok = g ? gg::mv(j, n, s) : x3::mv(j, n, s);
+        ++g_mv_calls; g_mv_jobs += n; g_mv_ns += now_ns() - t0;
+        return ok;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
@@ -9526,6 +9636,31 @@ struct Model::Impl {
         const double tv = now_ms();
         const bool ok = forward(tk, T, T, err, 0);
         st.verify_ms += now_ms() - tv;
+        if (prof_on) prof_collect();   // [mtp-prof] collect this window's stage marks (the decode loop is not the only caller)
+        if (st.drafts_rounds > 0 && st.drafts_rounds % 8 == 0) {   // [mtp] the round's split (the CUDA build printed it)
+            const double R = (double) st.drafts_rounds;
+            std::fprintf(stderr,
+                         "ds4 dspark: %lld rounds | offered %lld, accepted %lld (%.1f%%) | draft %.1f ms/round, "
+                         "verify %.1f ms/round, T=%d | %.2f tokens a round\n",
+                         (long long) st.drafts_rounds, (long long) st.drafts_offered,
+                         (long long) st.drafts_accepted,
+                         st.drafts_offered > 0 ? 100.0 * (double) st.drafts_accepted / (double) st.drafts_offered : 0.0,
+                         st.draft_ms / R, st.verify_ms / R, T,
+                         st.drafts_rounds > 0 ? (double) (st.drafts_accepted + st.drafts_rounds) / R : 0.0);
+            std::fprintf(stderr, "ds4 dspark eg: wait %.1f ms, io %.1f ms, rows %lld (cumulative)\n",
+                         (double) eg_wait_ns.load() / 1e6, (double) eg_io_ns.load() / 1e6, (long long) eg_rows_n.load());
+            std::fprintf(stderr, "ds4 dspark split: verify %.1f | of it inside the layers %.1f | rest %.1f ms/round\n",
+                         st.verify_ms / R, st.spec_layer_ms / R, (st.verify_ms - st.spec_layer_ms) / R);
+            std::fprintf(stderr, "ds4 dspark vol: swaps %lld, ram_experts %lld, skipped %lld (cumulative)\n",
+                         (long long) st.swaps, (long long) st.ram_experts, (long long) st.skipped);
+            std::fprintf(stderr, "ds4 dspark cpu: lane %.1f ms/window, cpu_experts %lld (cumulative)\n",
+                         st.cpu_ms / R, (long long) st.cpu_experts);
+            std::fprintf(stderr, "ds4 dspark winwait: %.1f ms/window (host side, DS4_WIN_HOSTWAIT)\n",
+                         st.win_wait_ms / R);
+            std::fprintf(stderr, "ds4 dspark mv: %.1f calls/window, %.1f jobs/call, host %.1f ms/window (cumulative %ld)\n",
+                         (double) g_mv_calls / R, (double) g_mv_jobs / (double) (g_mv_calls ? g_mv_calls : 1),
+                         (double) g_mv_ns / 1e6 / R, g_mv_calls);
+        }
         spec_win = false;
         if (!ok) return false;
         Dev& hd = devs[(size_t) head_dev];
@@ -9862,6 +9997,7 @@ struct Model::Impl {
             }
             const int clen_max = (int) ((p0 + T) / R);
             if (l.ix_src) {
+                prof_mark(d, 14);   // [b3] indexer split: keys
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0) {
                     x3::rows_f16(latent, HD, nullptr, ng, HD, c.lat16, s);
@@ -9878,10 +10014,12 @@ struct Model::Impl {
                     fi.pdst_stride = (long long) ik_rb();
                     finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                 }
+                prof_mark(d, 15);   // [b3] indexer split: the index keys are written
                 if (clen_max > 0 && !kv_only) {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
                         return false;
+                    prof_mark(d, 16);   // [b3] indexer split: wproj done
                     for (int a0 = 0; a0 < T; a0 += c.AI) {
                         const int na = std::min(c.AI, T - a0);
                         const int64_t pa = p0 + a0;
@@ -9895,6 +10033,7 @@ struct Model::Impl {
                         fi.freqs = freqs;
                         fi.quant = 3;
                         finish(c.iq, na * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
+                        prof_mark(d, 18);   // [b3] indexer split: wq_b + finish done
                         Rows lim;
                         lim.gen = 1;
                         lim.p0 = pa;
@@ -9925,6 +10064,7 @@ struct Model::Impl {
                                             (int) cand_stride(), s);
                             }
                             topk(c.scores, ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
+                        prof_mark(d, 19);   // [b3] indexer split: score + topk done
                         }
                     }
                 }
@@ -11503,12 +11643,19 @@ struct Model::Impl {
                          "(with the waits for streamed ones), between layers %.0f ms\n",
                          n, cprof_ms[1], cprof_ms[2], cprof_ms[3], cprof_ms[0]);
             {   // the finer table (ms, % of the sum)
-                static const char* nm_[16] = {"between layers", "attn rest (q_b, wo_a/b, hc_post)", "shared expert", "experts (incl waits)",
-                                              "engram", "attn mHC (mix/split/norm)", "attn projections", "compressor + indexer",
-                                              "q_b + rope", "sparse attention", "ffn mHC + router + sort", "", "", "", "", ""};
+                // 分块路径真正在打的标记是 11/12/13（11 = attn norms + qkv proj，12 = compressor + indexer，
+                // 13 = sparse attention）；0..10 那套名字与之一一对不上，保留原样以免改动既有输出。
+                static const char* nm_[24] = {"between layers", "attn rest (q_b, wo_a/b, hc_post)", "shared expert", "experts (incl waits)",
+                                              "engram", "attn mHC (mix/split/norm)", "attn projections", "compressor + indexer?",
+                                              "q_b + rope", "sparse attention?", "ffn mHC + router + sort",
+                                              "attn norms + qkv proj", "compressor + indexer (real)", "sparse attention (real)",
+                                              "  b3: compressor (compress_win)", "  b3: idx keys (wkv+finish)",
+                                              "  b3: idx wproj", "  b3: (17 unused)",
+                                              "  b3: slab wq_b+finish", "  b3: slab index_score+cand+topk",
+                                              "", "", "", ""};
                 double sum = 0;
                 for (double v : cprof_ms) sum += v;
-                for (int i = 0; i < 11; ++i)
+                for (int i = 0; i < 21; ++i)
                     std::fprintf(stderr, "ds4 prof  %-34s %9.1f ms %5.1f%%\n", nm_[i], cprof_ms[i], sum > 0 ? 100.0 * cprof_ms[i] / sum : 0.0);
                 struct Agg {
                     double ms = 0, flops = 0;
@@ -11886,13 +12033,14 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         plan_window(p0, T, wplan);
-        prof_window = prof_on && T == 1;
+        prof_window = prof_on && T >= 1;   // [mtp-prof] also time the T>1 verify windows
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
             if (!forward_par(p0, T, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
         st.layer_ms += now_ms() - tl;
+        if (spec_win) st.spec_layer_ms += now_ms() - tl;   // [mtp-prof] verification windows only
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
         if (std::getenv("DS4_PORT_LAYER") != nullptr) { std::fprintf(stderr, "ds4 mark: after eg_finish loop\n"); std::fflush(stderr); }
@@ -11968,7 +12116,7 @@ struct Model::Impl {
         for (int il = 0; il < g.nl; ++il) {
             Layer& l = L[(size_t) il];
             const bool port_trace = std::getenv("DS4_PORT_LAYER") != nullptr;   // [port] debug: which layer stalls
-            if (port_trace) { std::fprintf(stderr, "ds4 layer %d start\n", il); std::fflush(stderr); }
+            if (port_trace) { std::fprintf(stderr, "ds4 layer %d start %.3f\n", il, now_ms()); std::fflush(stderr); }
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
@@ -12425,6 +12573,7 @@ struct Model::Impl {
         fk.dst_stride = HD;
         finish(d.kvr, T, HD, HD, fk, s);
         if (!l.mtp) ext_to_ring(d.ext, l.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
+        prof_mark(d, 11);   // [b1] attn norms + q/kv projections done
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -12610,6 +12759,7 @@ struct Model::Impl {
                 }
             }
             if (ng > 0) dump_sub(d, "latent", l.il, p0, ng, d.latent, (size_t) ng * HD * 4);
+            prof_mark(d, 12);   // [b1] compressor + indexer done
             dump_sub(d, "topk", l.il, p0, T, d.topk, (size_t) T * topk_stride() * 4);
             for (int t = 0; t < T; ++t) ar.nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][t] : 0;
             ckv = sr.ckv[(size_t) l.dev];
@@ -12622,6 +12772,7 @@ struct Model::Impl {
         if (NHL > 0) {
             sparse_attn(d.q, d.ext, ckv, d.topk, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), d.o, s, ckv_fmt, 0, &d.attn_scr);
+            prof_mark(d, 13);   // [b1] sparse attention done
             dump_sub(d, "o", l.il, p0, T, d.o, (size_t) T * HQ * 4);
             Finish fo;
             fo.rd = g.rd;
@@ -12770,6 +12921,24 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
+                // [mtp-prof] DS4_WIN_HOSTWAIT=1: take the CPU lane's answer on the host, the way the token path's
+                // decode_gpu_kick does, instead of letting every kernel spin on the flag in-line (the window path's
+                // 1.6 ms a layer that is neither GPU work nor lane compute).
+                static const bool win_hostwait = ds4_dbg("DS4_WIN_HOSTWAIT");
+                if (win_hostwait && wa.wait_ptr != nullptr) {
+                    const unsigned* wp = (const unsigned*) wa.wait_ptr;
+                    const double tw = now_ms();
+                    for (long spins = 0; *(volatile const unsigned*) wp != wa.wait_val; ++spins) {
+                        if ((spins & 4095) == 0 && now_ms() - tw > 60000.0) {
+                            err = "layer " + std::to_string(l.il) + ": the window's service thread did not answer";
+                            return false;
+                        }
+                        cpu_relax();
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    st.win_wait_ms += now_ms() - tw;
+                    wa.wait_ptr = nullptr;   // (the answer is in memory now: the kernels need not spin)
+                }
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
