@@ -317,3 +317,50 @@ T=1 的专家走 `win_experts`（窗口内核）而不是 `moe_gate_up`/`moe_dow
    但 native IQ pack 没有图捕获（`generate.cpp:5502` 明确排除），只能手写融合内核。
 3. 两者必须同时降——单动一边已经被 §12 的测量证明是零收益。
 
+## 20. 决定性的一刀：路由专家只占解码的 ~13%
+
+把 `--experts` 从 6 降到 3、再降到 1（暖态，同一协议，192 token），看解码掉多少：
+
+| experts | 解码 | ms/token | gate/up | down+post | cpu-lane 自旋 |
+|---:|---:|---:|---:|---:|---:|
+| 6 | 25.32 tok/s | 38.7 | 5.17 | 5.17 | 6.31 |
+| 3 | 27.68 tok/s | 35.3 | 3.11 | 4.09 | 3.62 |
+| 1 | 28.36 tok/s | 34.4 | 1.60 | 4.55 | 2.91 |
+
+**把每 token 的专家从 6 个砍到 1 个，解码只从 25.3 涨到 28.4（+12%）。**
+也就是说：前四轮追的「专家放置 / PCIe 搬运 / 车道」这一整条线，天花板是这 ~13%；
+`--experts 1` 剩下的 34.4 ms 才是大盘。
+
+## 21. 大盘是什么：稠密权重（每 token 6.2 GB）
+
+`--pack-info` 的账：专家 132.1 GB @1.94 bpw（544 G 参数），**稠密 209.26 GB**，
+其中 **engram 202.97 GB**（只在第 1、14 层，按行读，行缓存 720 行），非 engram 稠密 = 6.29 GB。
+
+引擎启动时也自报 `weights 6.20 GB` 常驻显存 —— **这 6.2 GB 是每个 token 都要全读一遍的**，
+对比专家的 2.06 GB/token，稠密是专家的 3 倍。按 stage 表核对：
+
+| stage | ms/token | 对应字节 |
+|---|---:|---|
+| attn proj (norm+q_a/kv) | 6.9 | 稠密 |
+| attn tail (o_fin+wo) | 6.4 | 稠密 |
+| routing + shared | 5.5–6.3 | 稠密（shared expert） |
+| sparse attn + comp/idx | 2.5 | KV |
+| 专家 gate/up + down | ~10 | 2.06 GB 专家 |
+
+稠密那几格合计 ~21 ms ≈ 6.2 GB / 300 GB/s，**已经贴着带宽跑**（卡上约 450–500 GB/s）。
+所以「把内核写快点」对它们没用——**只能减少字节**。
+
+## 22. 因此唯一还能大改的一条：稠密权重降精度（现成工具，需拍板）
+
+仓库里有 `tools/dsv41/dense_requant.py`：把 attention / compressor / indexer / shared experts 重新量化成
+Q4_K / Q5_K / Q6_K / Q8_0，写成旁边一个 `dense.bin` 覆盖层（专家、Engram、embedding/head 都不动），
+再用 `pack_gguf.py --dense-override DIR` 接上。当前这些张量是 BF16/F32/F8_E4M3/Q5_K/Q6_K/Q8_0 的混合。
+
+估算：非 engram 稠密 6.2 GB、平均约 6.5 bpw → 换 Q4_K（4.5 bpw）约 **4.3 GB**，
+那 ~21 ms 的稠密阶段 → ~15 ms，**token 38.7 → ~32 ms，解码 25.3 → ~30 tok/s（+20%）**。
+代价是 attention/shared expert 的精度（Q4_K 对这两处通常是安全档，但要跑 `tools/dsv41/iq_bench.py` 的 24 题
+精度基准对比，且这是**用户可感知的质量取舍**，不是纯性能开关）。
+
+**下一步需要用户拍板**：要不要做这个覆盖层（约 20–30 分钟生成 + 一次精度基准）。
+如果不做，解码在这套 1.94 bpw 专家 + 6.5 bpw 稠密的格式下，天花板就在 ~28–30 tok/s 附近。
+
