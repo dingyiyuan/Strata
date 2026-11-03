@@ -1559,6 +1559,18 @@ struct Model::Impl {
                         std::fprintf(stderr, " %s %.2f ms", sn_[i_], st.prof_ms[i_] / (double) st.prof_tokens);
                 std::fprintf(stderr, " | total %.2f ms/token\n", tot / (double) st.prof_tokens);
             }
+            // [lead] the host's own time inside the layers, against the GPU's event total above: if the host is
+            // close to the GPU's number the token is enqueue-bound (the GPU waits for launches), if it is far
+            // below it the GPU is the wall and kernel fusion buys nothing.
+            {
+                static double last_lm = 0.0, last_gw = 0.0; static long long last_t3 = 0;
+                const double dl = st.layer_ms - last_lm, dg = st.gpu_wait_ms - last_gw;
+                const long long dn = nt2 - last_t3;
+                last_lm = st.layer_ms; last_gw = st.gpu_wait_ms; last_t3 = nt2;
+                if (dn > 0)
+                    std::fprintf(stderr, "ds4 host: %.2f ms/token in the layers (routing waits %.2f ms/token)\n",
+                                 dl / (double) dn, dg / (double) dn);
+            }
         }
     }
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
