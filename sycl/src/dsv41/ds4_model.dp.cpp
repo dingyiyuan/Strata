@@ -1465,7 +1465,7 @@ struct Model::Impl {
         return e;
     }
     void prof_mark(const Dev& d, int stage) {
-        if (ds4_dbg("DS4_TLOG")) {   // the host's own phase times (what the GPU meters do not see)
+        if (std::getenv("DS4_TLOG") != nullptr) {   // [lead] the host's own phase times (ds4_dbg is always false on the SYCL build)
             static double t_last = 0, acc[5] = {0, 0, 0, 0, 0}; static long n = 0; static bool reg = false;
             if (!reg) {
                 reg = true;
