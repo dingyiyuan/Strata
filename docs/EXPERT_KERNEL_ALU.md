@@ -1337,3 +1337,45 @@ hand-off 粒度、或主线程 help 份额、或内存延迟而非带宽）。
 
 只有当"谁花了 42 ms"被三个独立口径确认之后，解码优化才有意义。**这是本次会话在解码上留下的
 最重要的一条：不是没找到瓶颈，而是找到了一个测量口径互相打架的地方。**
+
+### 17.16 矛盾解决了：`cpu_experts` 数的是 **slot**，不是专家（实测读代码，2026-11-03 20:0x）
+
+```cpp
+if (!ents.empty() && rp.pad[0] == 0) {   // (staged: the device computes them - no CPU arithmetic)
+    const double tc = now_ms();
+    cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);   // ← 车道确实在这儿算
+    ... combine 进 rp.part[t] ...
+    st.cpu_ms += now_ms() - tc;
+    st.cpu_experts += nslots;            // ← 数的是 slot 数，不是 experts.size()
+}
+```
+`ds4_model.dp.cpp:9104–9122`
+
+两条结论：
+
+1. **`cpu_experts += nslots`**：一次调用处理的是 `ents`（日志里 `entries/call 4.58`），却只把 `nslots`
+   加进计数器。所以 `CPU lane x% of the experts` 这个百分比**分子分母口径不同**，它既不是专家占比，
+   也不是时间占比，**不能当结论引用**。上一轮那个"1.6% vs 79%"的矛盾到此解释完毕——错的是这个计数器。
+2. **那句注释 `(staged: the device computes them - no CPU arithmetic)` 是过期的**：代码在它下面照样调
+   `cpu_experts(...)` 做全量 CPU 算术。谁照着注释读，就会以为这几层是 GPU 算的。
+
+### 17.17 于是回到最初的判断，但这次三个口径自洽
+
+| 口径 | 值 | 是否自洽 |
+|---|---|---|
+| `cpu_ms` 42 ms/token，每次 call 1.01 ms | ≈41 call/token | ✅ |
+| 日志 `entries/call 4.58` | ≈190 专家/token（240 里 79%） | ✅ |
+| 物理：190 × 8.6 MB ÷ 42 ms | **≈39 GB/s** | ✅ 与实测 38 GB/s 吻合 |
+| ~~`CPU lane 1.6% of the experts`~~ | ~~4 个专家~~ | ❌ **计数器口径错，作废** |
+
+**所以车道确实做了约 190 个专家、42 ms，且确实在约 38 GB/s 上。** 上一轮"两个数互相矛盾"的结论
+要更正：不是数据矛盾，而是其中一个计数器（`cpu_experts`）数错了对象。
+
+### 17.18 但"少一半核不慢"仍然没被解释
+
+这是唯一还悬着的事实：38 GB/s 若是带宽受限，少核不该没关系；若是算力受限，少核该变慢。
+两个都不成立。剩下的可能是 `run_nodes` 里 **主机线程 `pools[0]->help()` 参与的那一份**：
+少核时池子变小、主机份额变大，总量不变（主机那一核的吞吐被顶上），于是总时间看起来不变。
+**这条是推断，未验证**；验证方法是把 `help()` 关掉（若可配置）再重复三档实验。
+
+下一轮做这一条——它同时能判定"38 GB/s 到底是不是带宽上限"。
