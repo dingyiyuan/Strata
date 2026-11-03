@@ -1379,3 +1379,40 @@ if (!ents.empty() && rp.pad[0] == 0) {   // (staged: the device computes them - 
 **这条是推断，未验证**；验证方法是把 `help()` 关掉（若可配置）再重复三档实验。
 
 下一轮做这一条——它同时能判定"38 GB/s 到底是不是带宽上限"。
+
+### 17.19 `help()` 没有开关，最后一悬案要靠一个小补丁（2026-11-03 20:2x）
+
+```cpp
+void help() { if (n_ > 0) work(gen_.load(std::memory_order_acquire)); }   // ds4_pool.hpp:105
+...
+pools[0]->help();                                                          // ds4_model.dp.cpp:7705，无条件
+```
+
+整个仓库没有 `LANE_HELP` / `NO_HELP` 之类的开关，所以"关掉主机 help 再测三档核数"**必须先改代码**。
+补丁很小（一行 `if (!getenv("DS4_LANE_NOHELP")) pools[0]->help();`），但要重编 + 三档重启测量。
+
+### 17.20 解码这一页的交接状态（写清楚，便于换会话继续）
+
+**已经确定的（实测）**
+
+| 事实 | 数值 |
+|---|---|
+| 解码稳态基线 | **16–18 tok/s（55–63 ms/token）**，引擎自报 `predicted_ms` |
+| 每 token 阶段表 | cpu-lane wait 27–33 / down+post 12.3 / attn proj 7.9 / routing+shared 7.6 / attn tail 6.6 / experts gate-up 2.5 / sparse attn 1.9 / comp+idx 1.4 |
+| 每 token 设备等待 | 39–40 次 ≈ 每层 1 次，`wait_seq`（`12865`/`12887`） |
+| 车道工作量 | 42 ms/token、≈41 call、≈190 专家（240 的 79%）、≈9 GB、**≈38 GB/s** |
+| 核心数敏感性 | FREE=2/8/16 → 17.6/18.1/17.3 tok/s，**无关** |
+| 依赖链 | attention(L) → 路由(L) → 专家(L) → attention(L+1)，**跨层不可重叠** |
+
+**已经排除的（都写过理由）**：把车道挪出关键路径、加线程、改工作项切分、当算力受限、当带宽受限。
+
+**两处真实的代码缺陷（已定位，未修）**
+
+1. `st.cpu_experts += nslots;`（`9121`）—— 数 slot 不数专家，导致 `CPU lane x% of the experts` 不可用；
+2. `9104` 那句注释 `(staged: the device computes them - no CPU arithmetic)` 与它下面的代码相反。
+
+**下一步（按顺序，都是小改动）**
+
+1. 加 `DS4_LANE_NOHELP` 开关测三档核数 → 判定 38 GB/s 是带宽还是主机份额；
+2. 修上面两处（计数器改成 `ents.size()`、删掉过期注释）；
+3. 再决定要不要动车道本体，或转去做 MTP（**MTP 可能是更大的杠杆**：一次吃多 token 摊薄每 token 固定的 42 ms 主机开销；注意记忆里"本机不划算"那条结论是在车道未优化、45 ms/token 的前提下测的，**必须重测**）。
