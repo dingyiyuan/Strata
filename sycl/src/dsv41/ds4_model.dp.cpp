@@ -10106,13 +10106,16 @@ struct Model::Impl {
             s->memset(c.acc, 0, (size_t)T * D * sizeof(*c.acc)))); // (no heads)
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
+            prof_mark(d, 20);   // [b4] end of the previous slab's tail
             if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            prof_mark(d, 21);   // [b4] wq_b GEMM done
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
             fr.vpp = NHL;
             fr.freqs = freqs;
             finish(c.q, na * NHL, HD, HD, fr, s);
+            prof_mark(d, 22);   // [b4] q rope+quantize done
             prof_mark(d, 8);
             if (a0 == 0 && na == T) dump_sub(d, "q", l.il, p0, T, c.q, (size_t) T * HQ * 4);
             AttnRows ar;
@@ -11652,10 +11655,11 @@ struct Model::Impl {
                                               "  b3: compressor (compress_win)", "  b3: idx keys (wkv+finish)",
                                               "  b3: idx wproj", "  b3: (17 unused)",
                                               "  b3: slab wq_b+finish", "  b3: slab index_score+cand+topk",
-                                              "", "", "", ""};
+                                              "  b4: tail after prev mark10", "  b4: attn wq_b GEMM",
+                                              "  b4: q rope+quantize (finish)", ""};
                 double sum = 0;
                 for (double v : cprof_ms) sum += v;
-                for (int i = 0; i < 21; ++i)
+                for (int i = 0; i < 23; ++i)
                     std::fprintf(stderr, "ds4 prof  %-34s %9.1f ms %5.1f%%\n", nm_[i], cprof_ms[i], sum > 0 ? 100.0 * cprof_ms[i] / sum : 0.0);
                 struct Agg {
                     double ms = 0, flops = 0;
