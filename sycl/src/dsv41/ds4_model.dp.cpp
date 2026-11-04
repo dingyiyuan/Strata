@@ -12956,6 +12956,9 @@ struct Model::Impl {
                 // [lead] the window's experts through the token kernels (m=1 is what they are written for), one token
                 // at a time: the plan's rows are per token (route_publish writes plan[t * kPicks + r]) and the lane's
                 // answer is per token (resps[slot].part[t] / cpu[t]), so this is the T=1 block unrolled over T.
+                // [lead] each token's gate/up output is kPicks * FF apart, the plan's row block: the token kernels write
+                // h[grp * FF] for grp in [0, k) and d.xg is P = kWin * kPicks slots, so t * FF would alias the next
+                // token's region (measured: it changed the tokens on a 32-token prompt while the grouped path did not).
                 x3::MoeArgs ma;
                 ma.plan_w = d.rw;
                 ma.lay = lay;
@@ -12982,8 +12985,8 @@ struct Model::Impl {
                     ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
                     ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
                     ma.cpu_flag = lead ? &resps[slot].cpu[t] : nullptr;
-                    if (mx3) gg::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
-                    else x3::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
+                    if (mx3) gg::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * kPicks * FF, s);
+                    else x3::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * kPicks * FF, s);
                 }
                 const double w1 = wt ? now_ms() : 0.0;
                 if (lead) wait_seq(&resps[slot].seq, sq, s);
@@ -12992,8 +12995,8 @@ struct Model::Impl {
                     ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
                     ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
                     ma.cpu_flag = lead ? &resps[slot].cpu[t] : nullptr;
-                    if (mx3) gg::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
-                    else x3::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
+                    if (mx3) gg::moe_down(ma, d.xg + (size_t) t * kPicks * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
+                    else x3::moe_down(ma, d.xg + (size_t) t * kPicks * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
                 }
                 if (wt) { wacc[0] += w1 - w0; wacc[1] += w2 - w1; wacc[2] += now_ms() - w2; ++wn; }
             } else {   // each distinct expert read once for the window's tokens
