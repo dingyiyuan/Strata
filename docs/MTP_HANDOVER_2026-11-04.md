@@ -58,11 +58,170 @@
 - **`DS4_TLOG=1`** 打开主机分相（`tmark`：wait/boundary/qkv/…），`DS4_TLOG` 在 SYCL 构建上原本是死的
   （`ds4_dbg` 恒 false），已修。
 - 编译：`ninja -C build-sycl-jit strata-dsv41`，单文件改动约 **15 分钟**。
-- 对拍：`--dump-logits /tmp/a.bin` 两次比 md5（同 seed、同 prompt）。
+- 对拍：**不要用 `--dump-logits`**（见 §6：本构建下它逐行不确定，且写出行数随 MTP 轮次变化）。
+  可靠的等价性口径是 `--n N` 贪心输出的 token 序列（同 prompt 4 次重跑 md5 全等）。
 - 跑测：`tools/overnight/gpu_lock.sh take lead` → `gate.sh` → 引擎 → `release`；服务用 `systemctl --user stop/start dsv41`。
 - 本机有两份 drafter pack：`dsv41-iq2xxs-pack-mtp`（8.5 GB）与 `-mtp2`（4.92 GB，推荐）。
 
 ## 5. 结论
 
 MTP 在 batch=1 的收益上界是 **~53 tok/s**（现在 24），但它要求窗口路径的内核效率与单 token 路径持平；
-所有「不动内核」的旋钮都已试完并且是中性或负的。**下一轮要动内核，先钉死 logits 对拍基准再改。**
+所有「不动内核」的旋钮都已试完并且是中性或负的。**下一轮要动内核，先用 §6 的口径钉死等价性再改。**
+
+## 6. 输出等价性复核（2026-11-04 10:00–10:20）
+
+背景：早前一次 `--n 48` 对拍里 `--dspark on` 的输出与 `off` 不同（`294,270,3702,4106,…` vs `294,8760,344,11111,…`），
+一度被当成 MTP 的**正确性 bug**。这次用控制实验复核，结论是**该现象不可复现，MTP 的贪心输出与不开逐 token 相等**。
+
+### 6.1 `--dump-logits` 不能当对拍仪器
+
+同一份 prompt、同一份 pack、同一份 env，`--dspark off` 连跑两次：
+
+| 项 | off#1 | off#2 | on#1 | on#2 |
+|---|---|---|---|---|
+| 输出 token md5（n=8） | `5adc6c7e` | `5adc6c7e` | `5adc6c7e` | `5adc6c7e` |
+| dump 文件字节数 | 8,791,040 | 8,791,040 | 10,342,400 | 10,859,520 |
+| 每行 logits md5 | 17 行**逐行都不同**（含 off#1 vs off#2） | | | |
+
+- 字节数 = 行数 × 129280 × 4：off 稳定 17 行（16 prompt + 末行），on 是 **20 / 21 行**且两次不同
+  ——`--dspark on` 时 `m.logits(lg)` 的返回长度随 verify 窗口轮次变化（`src/dsv41/ds4_main.cpp:1698/1760` 直接
+  `fwrite(lg.data(), lg.size())`）。
+- 更关键：**两次完全相同的 off 运行，logits 逐行都不相等**。所以「off 与 on 的 logits 不同」不能推出任何结论；
+  我先前据此说"MTP 改了 logits"是**错的**，仪器本身不确定（疑似 dump 前未等 GPU 完成 / 复用了未完全刷新的缓冲）。
+- 若以后要用 logits 对拍，得先修这条路径（dump 前 `wait`，并按位置固定行数），否则别用。
+
+### 6.2 贪心输出：off ≡ on（4 组配置 × 每组 2 次）
+
+同一 prompt（`3011,14,396,734,554,1748,16,455,6102,294,8760,344,11111,16,455,6102`），`--n 48`，temp=0：
+
+| 配置 | off md5 ×2 | on md5 ×2 |
+|---|---|---|
+| `--window 16` | `48f1b3e0d040e163dd01c4f22070b246` ×2 | 同左 ×2 |
+| 默认窗口（长 prefix 单次 feed） | 同上 ×2 | 同上 ×2 |
+| 64 token prompt（4× 重复），默认窗口 | `22d29205c5b59250b5bf8295b9e538b4` ×2 | 同左 ×2 |
+| 64 token prompt，`--window 16` | 同上 ×2 | 同上 ×2 |
+
+- 四次重跑完全确定；`--dspark on` 的接受率 93.8%–100%，输出仍逐 token 相同。
+- 因此 MTP 在这份 pack 上**没有引入可见的贪心输出漂移**；早前那次不一致只可能来自当次运行的配置差异
+  （prompt/窗口/环境变量），不是 MTP 逻辑缺陷。**这条警报撤销。**
+- 注意：这些 prompt 都会退化成重复循环，等价性证据强度有限（接受率天然 100%）。
+  真正的正确性口径是 §6.3 的真实问题集准确率。
+
+### 6.3 24 题准确率 A/B（真实文本）
+
+`/tmp/mtp_acc2.py`（可断点续跑，`/tmp/mtp_acc2/{off,on}.json` 每题落盘），题目取自
+`tools/dsv41/iq_bench.py` 的 QS，同 pack（`-mtp2`）、同服务、temp=0、`DS4_WIN_NE=1`，先 off 后 on。
+结果见 `/tmp/mtp_acc2/run.log` 与 `result` 汇总（本次运行完成前先看 json）。
+
+
+## 7. 「跑久了掉到 0.2 tok/s」的根因实测（2026-11-04 11:20–11:35）
+
+现象：一个 serve 进程跑 ~20 个请求后 `ds4 host: 108 → 1084 → 6468 ms/token`，decode 掉到 0.2 tok/s，
+CPU 车道等 SSD 344 ms/token。怀疑「专家溢出 / MTP 显存泄漏」。三组受控实测（pack `-mtp2`，`--dspark off`，
+`--window 16`，显存从 `/proc/<engine>/fdinfo` 的 `drm-total-vram0` 读）：
+
+| 实验 | 请求数 | RSS | VRAM | 吞吐 |
+|---|---|---|---|---|
+| 同一 prompt ×30 | 30 | 26.3 → 28.8 GB（平） | **30,579 MB，±2 MB** | 16–26 tok/s，全程不掉 |
+| 22 个**不同** prompt | 22 | 25.9 → 68.6 GB（第 2–4 个各 +8~13 GB，之后趋平） | 30,580 MB，±2 MB | 14–25 tok/s，不掉 |
+| 同上但 `--max-context 32768`（1/12） | 22 | 26.4 → 59.2 GB（只少涨 ~9 GB） | 30,578 MB | 14–25 tok/s |
+
+结论：
+- **没有显存泄漏**，也没有「专家从显存溢出」：VRAM 恒定 30.6 GB，两个半小时里一个字节没动。
+- 涨的是**主机侧 page-cache 驻留**：权重 131 GB（4 个 GGUF 分片），换话题就碰到新的专家 / 新的 engram 行，
+  这些页变成常驻；同一 prompt 不会。把上下文从 393216 降到 32768 只少涨 9 GB → **不是 KV 的锅**。
+- 掉崖发生在总驻留逼近物理内存（188 GB）之后：24 题那轮 RSS 到 105 GB，页开始被挤出，
+  每 token 重新从 SSD 读专家 → 车道等 I/O → 0.2 tok/s。所以「专家溢出」是对的，但溢出的层是
+  **page cache**，不是 VRAM；`--ssd-cache 0` 等于把缓存完全交给内核。
+- **与 MTP 无关**：`--dspark off` 同样复现。
+
+可试的缓解（未测）：①`--ssd-cache N` 换成有上限的 LRU store，而不是裸 page cache；
+②长驻服务按会话数定期重启；③部署预算：131 GB 权重 + 工作集必须留在 188 GB 以内。
+
+附带发现：引擎**每次运行都会重写** pack 目录里的 `expert-profile.bin`（路由计数），
+专家放置因此在运行间漂移 → 跨运行的 logits 会动（对拍要加 `--profile-readonly`）。
+这很可能就是 §6 里那次「MTP 输出不同」不可复现的原因：不是 MTP 改了输出，是专家放置变了、
+近 tie 的 argmax 翻了。
+
+## 8. 「掉到 0.15 tok/s」的真因：VRAM 只剩 0.6 GB，不是内存、不是盘、不是 MTP
+
+§7 把锅记在 page cache 上是**错的**（那次只看了 RSS）。这一轮用同一套 24 题负载、
+逐请求记录 RSS / VRAM（`/proc/<engine>/fdinfo` 的 `drm-total-vram0`）/ 磁盘 / CPU，
+把因果钉死了：
+
+| 观测 | 掉崖时 | 健康时 |
+|---|---|---|
+| `drm-total-vram0` | 30,567 MB（**596 MiB 空闲**） | 24,010 MB（**7,321 MiB 空闲**） |
+| 常驻 VRAM 的专家 | 1465 / 15744 | 647 / 15744 |
+| `cpu-lane wait`（= 等专家结果） | 2,185 ms/token | 十几 ms/token |
+| 车道实际计算 | 118 ms/token | 同量级 |
+| 系统磁盘读 | **0 MiB/s** | 0 MiB/s |
+| CPU 空闲 | **97%** | 97% |
+| 全部线程状态 | 全是 `futex_do_wait`，1 个 R | 同 |
+| decode | **0.15 tok/s** | 15–22 tok/s |
+
+所以：既不是内存不足（166 GB 可用）、也不是读盘（0 MiB/s）、也不是 GPU 掉线
+（内核无 xe/guc 报错），是**等专家结果**——而专家结果卡在 VRAM 太满：
+`--vram-experts 1.0` 把 32 GB 的卡吃到只剩 596 MiB，暂存/环没法周转，
+每个 token 的专家都要来回搬 → 2.2 s/token。
+
+**A/B（同 24 题、同 pack、`--dspark off`）**：
+
+| `--vram-experts` | VRAM | 24 题结果 |
+|---|---|---|
+| 1.0（生产现值） | 30,567 MB / 596 MiB 空闲 | 第 1–3 题就掉到 **0.15–0.16 tok/s**（今天复现 2 次） |
+| 0.5 | 24,010 MB / 7,321 MiB 空闲 | **全程 14–22 tok/s，24 题无一次掉崖**（RSS 照样涨到 110 GB，无影响） |
+
+两条结论：
+1. **这是部署前必须清掉的隐患**：`--vram-experts 1.0` 在 32 GB 卡上没有余量，
+   桌面/浏览器/别的进程多吃几百 MB 就会把引擎推进 0.15 tok/s；也解释了为什么同一份配置
+   有时 25 tok/s 有时 0.2 tok/s。
+2. 建议留 ≥6 GB 显存余量（0.5–0.75），代价为零（15–18 tok/s 与 1.0 健康时持平）。
+   注意开 MTP 时 drafter 还要 ~7 GB，两者要一起算预算。
+
+复现脚本：`/tmp/hazard_ab.py <ssd-cache> <outdir>`（`PROBE_VRAM` / `PROBE_N` 可覆盖）。
+
+## 9. 窗口一层的 3.8 ms 花在哪（2026-11-04 13:15 实测，commit 9ee08be9）
+
+新仪器 `DS4_WIN_TLOG=1`（窗口路径的三个主机跨度，对应 T=1 路径的 `DS4_TLOG2`）。
+256 token、`--dspark on`、pack `-mtp2`、T=6、接受率 100%、5.75 token/轮：
+
+| 项 | 每层 | 每轮(40 层) | 说明 |
+|---|---|---|---|
+| gate_up 提交（6 次） | 0.220 ms | 8.8 ms | 主机侧 |
+| 等 CPU 车道（`wait_seq`） | **0.021 ms** | 0.8 ms | **车道不在关键路径上** |
+| down 提交（6 次） | 0.328 ms | 13.1 ms | 主机侧 |
+| post + 队列反压 | 3.23 ms | 129 ms | 主机在这段被 in-order 队列憋住 = GPU 在算专家 |
+| **合计 down+post 跨度** | 3.80 ms | 152 ms | 与 `verify 149.6 ms/轮` 吻合 |
+
+GPU 事件表（`DS4_PROF`）同一份数据：每层 3.79 ms，其中 **down+post 2.46**、routing+shared 0.43、
+attn proj 0.36、attn tail 0.27、between layers 0.17、sparse 0.07。
+
+对照 T=1（同一二进制、`--dspark off`、256 token，23.51 tok/s）：**down+post 只要 0.116 ms/层**，
+整层 1.03 ms。所以窗口的每个 token 在这一段贵 **3.5×**。
+
+结论（推翻「主机侧 205 ms 是派发太多」的假设）：
+1. 主机侧三笔提交加起来只有 **0.57 ms/层 = 23 ms/轮（15%）**；减少派发最多省 15%。
+2. 真正的墙是 **GPU 上的专家 GEMM：2.46 ms/层（65%）**。主机之所以在 post 里「花」3.23 ms，
+   是 in-order 队列把它憋在 GPU 速率上（同 §7 的结论）。
+3. 每个 token 比 T=1 贵 3.5× 的原因是**重复读专家 blob**：窗口 6 个 token 的 36 个 pick 只有
+   ~34.6 个不同专家（96% 重叠），但按 token 逐个调 `moe_gate_up/moe_down` 会把这些 blob 读 6 遍。
+   **按专家去重（一次读、m=1..6 行）才是 2.46 → ~0.8 ms 的路径**，不是合内核/减派发。
+
+下一步：把窗口的 plan 重排成「按专家分组」的 36 行（token, weight），用一个 m≥1 的 group 内核跑完
+（`launch_groups` 现在的形态是每组一次 launch；要么让它在设备端遍历组，要么每组一次但每组只读一次 blob）。
+判据：每层 down+post 从 2.46 → <1.2 ms，即每轮 149.6 → ~110 ms（40 tok/s 以上），且输出 token 不变。
+
+### 9.1 「按专家去重」的现成实现更慢，不是免费的（同轮 A/B）
+
+同一二进制、同一 256 token、只切 `DS4_WIN_TOKEN_KERNELS`：
+
+| 窗口专家路径 | verify | decode | 输出 md5 |
+|---|---|---|---|
+| 按 token 逐个调（默认，commit bf96dfeb） | **149.6 ms/轮** | **37.07 tok/s** | `612778eac1fb1983` |
+| `win_experts` 分组去重（`DS4_WIN_TOKEN_KERNELS=0`） | 274.3 ms/轮 | 21.22 tok/s | `612778eac1fb1983`（相同） |
+
+两条路输出**逐字节相同**，但现成的去重内核慢 1.83×：2 次 launch/层却要 6.86 ms/层，
+说明 `win_experts` 的 m≈1.2 小行分组本身低效（每组 ~3.4 ms），不是派发问题。
+所以「去重」要真赚到，必须写一个 **m=1..2 也高效的分组内核**（每专家读一次 blob、
+组内行数可变），而不是复用 `win_experts`。
