@@ -242,3 +242,36 @@ attn proj 0.36、attn tail 0.27、between layers 0.17、sparse 0.07。
   所以：**A/B 必须固定 `--vram-experts`**，它既影响速度也影响输出。
 - 部署建议：1.0 只有 596 MiB 余量（§8 的掉崖），0.75 同速且留 3.8 GB，是安全档；
   代价是那条采样路径（5.22 token/轮）。
+
+## 11. 一个真 bug（已修）+ 一个更麻烦的事实：MTP 路径**逐次运行不可复现**
+
+### 11.1 修掉的越界别名（commit 98ab6b07）
+
+`bf96dfeb` 的按 token 路径里，每个 token 的 gate/up 输出写成 `d.xg + t * FF`，
+但 token 内核写的是 `h[grp * FF]`（grp = 0..k-1），所以 token t 实际占了
+`[t*FF, t*FF + k*FF)`——**和 token t+1 的区域重叠**。正确步长是 `kPicks * FF`
+（`d.xg` 本来就是按 `P = kWin * kPicks` 个槽分配的，`plan_ptr` 也是按 `t*kPicks + r` 排的）。
+
+- 证据（32 token、新 prompt、`--profile-readonly` 冻结专家放置）：修之前 K=1 与 K=0 的输出不同；
+  修之后同一对配置输出**相同**（`3dd8656c…`）。
+- 修后速度没有回退，反而略快：256 token **38.94 tok/s**（修前 37.07），`--dspark off` 23.51 → **+66%**。
+- 教训：`bf96dfeb` 里那句「generated ids bit-identical to the old path」是**在退化重复 prompt 上得到的，不成立**。
+
+### 11.2 更麻烦的：`--dspark on` 逐次运行输出不一样（不是本次改动引入）
+
+同一二进制、同一 prompt、同一参数、`--profile-readonly` 冻结放置、连跑两次：
+
+| 配置 | 第 1 次 | 第 2 次 |
+|---|---|---|
+| `DS4_WIN_TOKEN_KERNELS=0`（老的分组路径） | `bed122b2…` | `62357cf7…`（**不同**） |
+| `DS4_WIN_TOKEN_KERNELS=1`（本次路径） | `3dd8656c…` | `12ebf71d…`（**不同**） |
+
+两条路径都会在两次运行之间变。所以**「MTP 输出与基线逐字节一致」这个口径本身不成立**，
+之前几次 md5 相同是运气。可能的原因（未定论）：CPU 车道与显存的专家归属随运行状态变
+（§10 已证 `--vram-experts` 一改输出就变），车道的 fp32 归约与 GPU 归约不同 → 近 tie 的 argmax 翻。
+
+**结论与后续协议**：
+- 等价性只能用**统计**判据（24 题准确率、KL、或多次采样的分布），不能用单次 md5。
+- 之前「24 题准确率 19/24 vs 19/24」这类结论仍然成立（那是统计口径）。
+- 若要真正的逐位对拍，得先让专家归属确定化（固定 `--vram-experts`、关 `--expert-cache`、
+  或加一个「所有专家都走同一路径」的测试开关）。
