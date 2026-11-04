@@ -12949,6 +12949,36 @@ struct Model::Impl {
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
+            } else if (moe_token_path && T <= 8 && [] {   // [lead] default ON: measured 37.3 vs 23.3 tok/s at 512 tokens
+                           const char* v = std::getenv("DS4_WIN_TOKEN_KERNELS");
+                           return v == nullptr || std::atoi(v) != 0;
+                       }()) {
+                // [lead] the window's experts through the token kernels (m=1 is what they are written for), one token
+                // at a time: the plan's rows are per token (route_publish writes plan[t * kPicks + r]) and the lane's
+                // answer is per token (resps[slot].part[t] / cpu[t]), so this is the T=1 block unrolled over T.
+                x3::MoeArgs ma;
+                ma.plan_w = d.rw;
+                ma.lay = lay;
+                ma.k = l.k_exp;
+                ma.n_embd = D;
+                ma.n_ff = FF;
+                ma.limit = g.lim;
+                const bool mx3 = lay.fmt == gg::kFmtMXFP4;
+                for (int t = 0; t < T; ++t) {
+                    ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
+                    ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
+                    ma.cpu_flag = lead ? &resps[slot].cpu[t] : nullptr;
+                    if (mx3) gg::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
+                    else x3::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
+                }
+                if (lead) wait_seq(&resps[slot].seq, sq, s);
+                for (int t = 0; t < T; ++t) {
+                    ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
+                    ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
+                    ma.cpu_flag = lead ? &resps[slot].cpu[t] : nullptr;
+                    if (mx3) gg::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
+                    else x3::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
+                }
             } else {   // each distinct expert read once for the window's tokens
                 gf::MoeWin mw;
                 mw.plan_ptr = d.plan_ptr;
