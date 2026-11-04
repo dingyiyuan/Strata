@@ -12964,6 +12964,20 @@ struct Model::Impl {
                 ma.n_ff = FF;
                 ma.limit = g.lim;
                 const bool mx3 = lay.fmt == gg::kFmtMXFP4;
+                // [lead] DS4_WIN_TLOG: where a window layer's host time goes (ds4_dbg is constexpr false on SYCL).
+                // The token path's three spans (DS4_TLOG2) for the window: the T gate/up submits, the lane wait, the
+                // T down submits.  post (allreduce + hc_post + the f_pre copy) is the tlog's down+post span less these.
+                static const bool wt = std::getenv("DS4_WIN_TLOG") != nullptr;
+                static double wacc[3] = {0, 0, 0}; static long wn = 0; static bool wreg = false;
+                if (wt && !wreg) {
+                    wreg = true;
+                    std::atexit([] {
+                        std::fprintf(stderr, "win_tlog: %ld layers | host ms a layer: gate_up %.3f  wait %.3f  down %.3f\n",
+                                     wn, wn ? wacc[0] / (double) wn : 0.0, wn ? wacc[1] / (double) wn : 0.0,
+                                     wn ? wacc[2] / (double) wn : 0.0);
+                    });
+                }
+                const double w0 = wt ? now_ms() : 0.0;
                 for (int t = 0; t < T; ++t) {
                     ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
                     ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
@@ -12971,7 +12985,9 @@ struct Model::Impl {
                     if (mx3) gg::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
                     else x3::moe_gate_up(ma, d.x + (size_t) t * D, d.xg + (size_t) t * FF, s);
                 }
+                const double w1 = wt ? now_ms() : 0.0;
                 if (lead) wait_seq(&resps[slot].seq, sq, s);
+                const double w2 = wt ? now_ms() : 0.0;
                 for (int t = 0; t < T; ++t) {
                     ma.plan_ptr = d.plan_ptr + (size_t) t * kPicks;
                     ma.cpu_part = lead ? resps[slot].part[t] : nullptr;
@@ -12979,6 +12995,7 @@ struct Model::Impl {
                     if (mx3) gg::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
                     else x3::moe_down(ma, d.xg + (size_t) t * FF, d.sh_out + (size_t) t * D, d.moe_out + (size_t) t * D, s);
                 }
+                if (wt) { wacc[0] += w1 - w0; wacc[1] += w2 - w1; wacc[2] += now_ms() - w2; ++wn; }
             } else {   // each distinct expert read once for the window's tokens
                 gf::MoeWin mw;
                 mw.plan_ptr = d.plan_ptr;
