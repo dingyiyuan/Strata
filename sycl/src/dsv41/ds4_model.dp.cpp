@@ -9035,14 +9035,31 @@ struct Model::Impl {
         // and how long it waits between requests (the gap the device's pacing shows).  Off: not a clock read.
         const bool lane_log = std::getenv("DS4_HEAD_SPLIT") != nullptr;
         double t_last_pub = 0.0, t_obs = 0.0;
+        // [lead] DS4_LANE_TLOG: is the lane idle because the device never published the request it is looking for?
+        // The long-session stall shows the decode thread waiting ~1 s a token for the lane's answer while the lane's
+        // own compute counter stays small - one of the two is waiting for something that was never published.
+        static const bool lane_tlog = std::getenv("DS4_LANE_TLOG") != nullptr;
+        double t_spin = 0.0;
+        unsigned long long n_long = 0;
         while (!quit.load(std::memory_order_relaxed)) {
             Req& r = reqs[next % kRing];
             if (*(volatile unsigned*) &r.seq != next) {
+                if (lane_tlog) {
+                    if (t_spin == 0.0) t_spin = now_ms();
+                    else if (now_ms() - t_spin > 200.0 && n_long < 20) {
+                        std::fprintf(stderr, "lane_tlog: waiting %.0f ms for request %u in slot %zu (slot says %u)\n",
+                                     now_ms() - t_spin, next, (size_t) (next % kRing),
+                                     (unsigned) *(volatile unsigned*) &r.seq), std::fflush(stderr);
+                        ++n_long;
+                        t_spin = now_ms();
+                    }
+                }
                 cpu_relax();
                 if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(2))
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
                 continue;
             }
+            t_spin = 0.0;
             std::atomic_thread_fence(std::memory_order_acquire);
             if (lane_log) {
                 t_obs = now_ms();
