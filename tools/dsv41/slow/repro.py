@@ -97,7 +97,9 @@ def main():
     except Exception as e:
         print(f"  !! the load itself failed: {type(e).__name__} - this round is not a measurement", flush=True)
     prev = 0
-    for r, q in enumerate(QS, 1):
+    nq = int(os.environ.get("R3_NQ", str(len(QS))))
+    for r in range(1, nq + 1):
+        q = QS[(r - 1) % len(QS)]
         body = {"model": "m", "messages": [{"role": "user", "content": q}], "max_tokens": 128, "temperature": 0}
         rq = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=json.dumps(body).encode(),
                                     headers={"Content-Type": "application/json", "Authorization": "Bearer k"})
