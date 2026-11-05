@@ -353,3 +353,27 @@ attn proj 0.36、attn tail 0.27、between layers 0.17、sparse 0.07、comp+idx 0
   多出来的窗口时长换不到 token。
 - 注意 B 组是 `--vram-experts 0.5`（22 GB 左右常驻）；同一配置在 1.0 时真实文本能到 34.3 tok/s，
   但 0.75/1.0 在长真实会话里会掉崖（§14），所以 34 那个数需要显存余量，不能当稳定值。
+
+## 16. 长会话掉速：soak 抓到的第一个确定的失效（2026-11-05 11:30）
+
+soak：`--dspark on`、`--vram-experts 1.0`、200 个真实多样请求、`DS4_PROF=1`、`DS4_RING_TLOG=1`、
+请求 <5 tok/s 即抓现场。**第 71 个请求抓到**：
+
+| 项 | 值 |
+|---|---|
+| 引擎 RSS / 显存 | **126 GB** / 30.2 GiB（满） |
+| 线程 | 61 个 `futex_do_wait` + 1 个 `hrtimer_nanosleep` |
+| 累计 `swaps` | 4557 |
+| `prof window per LAYER` | total 3.81 ms（down+post 2.44）—— **窗口本身是健康的** |
+| `dspark split` | verify 141 ms/轮，层内 135 —— **也健康** |
+| 请求速率 | 31 token / 7375 ms = **4.2 tok/s** |
+| **接受率** | 前 60 个请求累计 ~71%，最后两个请求 **`drafts 0 of 240 kept` / `0 of 135 kept`** |
+
+结论：这一次的掉速**不是**窗口变慢，而是**草稿突然全部被拒**（接受率 71% → 0），于是每轮只出 1 个 token，
+速度掉 ~6 倍。verify 每轮仍是 141 ms。
+
+**顺带否掉了一个假设**：`ring_tlog: 0 slot waits, 0 ms in all, worst 0 ms; 0 breaks` ——
+生产线程的"环形缓冲槽 2 ms 轮询"这条路**整个 soak 一次都没走到**，所以它不是原因（那个 spin 计数改动已回退）。
+
+下一步：接受率为什么突然归零。嫌疑人：drafter 与 trunk 共享的 KV/ring 状态在第 ~70 个请求后不再一致
+（`swaps 4557`、RSS 126 GB 都在这个时间点附近），或 slot 复用（`106 reused + 17 read`）在长会话里累积错位。
