@@ -420,6 +420,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 
 int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
     std::vector<int> eos = parse_ids(eos_list);
+    // [lead] DS4_ROUND_LOG in serve mode too: a round's tag, drafts offered, kept and their confidences - the file the
+    // long-session soak needs to tell "the drafter lost confidence" from "the trunk stopped agreeing with it".
+    if (const char* f = std::getenv("DS4_ROUND_LOG")) g_round_log = std::fopen(f, "wb");
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
