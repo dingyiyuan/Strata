@@ -82,7 +82,20 @@ def main():
         if sh(f"curl -sf --max-time 2 http://127.0.0.1:{PORT}/health"):
             break
         time.sleep(1)
+    # a leftover engine from an earlier round would hold the VRAM and hang this one's load: wait until no other
+    # engine is alive, then force the load with a one-token request and wait for the engine's own start line
+    for _ in range(60):
+        if not sh("pgrep -f 'strata-dsv41 --serve' | head -1"):
+            break
+        time.sleep(2)
     print(f"=== {TAG}: vram {VRAM} {' '.join(EXTRA)} (port {PORT}, timeout {TIMEOUT}s) ===", flush=True)
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0}
+    rq = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=json.dumps(body).encode(),
+                                headers={"Content-Type": "application/json", "Authorization": "Bearer k"})
+    try:
+        urllib.request.urlopen(rq, timeout=900).read()
+    except Exception as e:
+        print(f"  !! the load itself failed: {type(e).__name__} - this round is not a measurement", flush=True)
     prev = 0
     for r, q in enumerate(QS, 1):
         body = {"model": "m", "messages": [{"role": "user", "content": q}], "max_tokens": 128, "temperature": 0}
