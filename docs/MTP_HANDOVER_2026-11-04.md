@@ -377,3 +377,24 @@ soak：`--dspark on`、`--vram-experts 1.0`、200 个真实多样请求、`DS4_P
 
 下一步：接受率为什么突然归零。嫌疑人：drafter 与 trunk 共享的 KV/ring 状态在第 ~70 个请求后不再一致
 （`swaps 4557`、RSS 126 GB 都在这个时间点附近），或 slot 复用（`106 reused + 17 read`）在长会话里累积错位。
+
+## 17. 长会话掉速的第二种形态：GPU 侧 down+post 从 2.4 → 15.4 ms/层（2026-11-05 13:00）
+
+用 `DS4_TLOG=1` + `DS4_PROF=1` 复现（vram 1.0、3 个请求，第 3 个掉到 0.29 tok/s），抓到的分层数据：
+
+| 项 | 健康 | 掉速时 |
+|---|---|---|
+| `prof window per LAYER` total | 3.81 ms | **~17 ms**（down+post 2.44 → **15.40**） |
+| `tmark per layer` 的 host `wait` | 2.38 ms | **20.74 ms** |
+| `ds4 host` | 120 ms/token | **1923 ms/token** |
+| `cpu-lane wait` | 0.20 ms/层 | 0.81 ms/层（**很小**） |
+| `swaps` | — | 1061 → 1071 还在涨 |
+| 线程 | — | 60 futex + 1 hrtimer_nanosleep + 1 `Rl`(92% CPU，是 `serve_lane` 的空转服务循环，常态) |
+| 磁盘/读量 | — | 启动后累计 rchar 152 GB，掉速那一刻 read_bytes 不动 |
+
+**结论：这一次掉速是 GPU 侧的专家 GEMM 慢了 6 倍，主机只是在等它**（host 19xx ms/token ≈ 40 层 × 20.7 ms 的 `wait`）。
+不是主机派发、不是车道、不是磁盘；`cpu-lane wait` 只有 0.8 ms/层。和 §16 的"接受率归零"是两种不同的失效。
+
+嫌疑：`--vram-experts 1.0` 把显存钉满（剩 596 MiB）后，每层的专家要么走环形缓冲换入换出（`swaps` 持续增长），
+要么走 PCIe 暂存，专家 GEMM 就等这个搬运。下一步要量的是**每层专家搬运的字节数和耗时**（ring 换入 vs PCIe 暂存），
+以及 `--vram-experts 1.0` 与 0.5 在同一个请求上的 `swaps` 增速对比。
