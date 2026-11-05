@@ -18,7 +18,8 @@ TIMEOUT = int(os.environ.get("R3_TIMEOUT", "90"))
 PORT = int(os.environ.get("R3_PORT", "8173"))
 QS = ["Explain how a transformer attention layer works, with the shapes.",
       "List ten tips for debugging a memory leak in C++.",
-      "Write a haiku about autumn, then explain the imagery."]
+      "Write a haiku about autumn, then explain the imagery.",
+      "Summarise the causes of the First World War in one paragraph."]
 
 
 def sh(c):
@@ -89,11 +90,13 @@ def main():
                                     headers={"Content-Type": "application/json", "Authorization": "Bearer k"})
         t1 = time.time()
         try:
-            json.loads(urllib.request.urlopen(rq, timeout=TIMEOUT).read())
+            json.loads(urllib.request.urlopen(rq, timeout=TIMEOUT if r > 1 else max(TIMEOUT, 600)).read())
             ok = True
         except Exception as e:
             ok = False
-            print(f"  #{r} STALL (>{TIMEOUT}s, {type(e).__name__})", flush=True)
+            # #1 carries the model load (~90 s) - a timeout there is not the bug
+            tag = "LOAD" if r == 1 else "STALL"
+            print(f"  #{r} {tag} (>{TIMEOUT}s, {type(e).__name__})", flush=True)
         sw, dp, tp, rt = stats()
         if ok:
             print(f"  #{r} {time.time()-t1:6.1f}s | {rt[0] if rt else '?':>4} tok {rt[2] if rt else '?':>6} tok/s | "
