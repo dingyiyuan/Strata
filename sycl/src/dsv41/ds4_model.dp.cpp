@@ -12928,6 +12928,32 @@ struct Model::Impl {
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
+            // [lead] DS4_LANE_BP (default on): backpressure before the device overwrites a mailbox slot.  The
+            // service thread consumes `reqs` at its own pace; once it falls a whole lap (kRing = 64 requests) behind,
+            // the publish lands on a slot it has not read yet and the request is lost - the decode thread then waits
+            // forever for an answer nobody will publish.  Measured (DS4_LANE_TLOG): "waiting 200 ms for request 10335
+            // in slot 31 (slot says 10271)" - 10335 - 10271 = 64, exactly one lap.  So: do not reuse a slot until the
+            // lane has answered the request that used it one lap ago.
+            static const bool lane_bp = [] {
+                const char* v = std::getenv("DS4_LANE_BP");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lead && lane_bp && sq >= (unsigned) kRing) {
+                const unsigned want = sq - (unsigned) kRing;
+                if (*(volatile unsigned*) &resps[slot].seq < want) {
+                    const double t0b = now_ms();
+                    unsigned long long nb = 0;
+                    while (*(volatile unsigned*) &resps[slot].seq < want) {
+                        if ((nb++ & 4095) == 0 && now_ms() - t0b > 60000.0) {
+                            err = "layer " + std::to_string(l.il) + ": the CPU lane did not answer request " +
+                                  std::to_string(want) + " in 60 s (the device would lap the mailbox)";
+                            return false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    }
+                    st.lane_bp_ms += now_ms() - t0b;
+                }
+            }
             int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
             for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
                 const Layer* nx = ahead_layer(L0, a);
