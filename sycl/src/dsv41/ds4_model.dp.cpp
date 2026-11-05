@@ -4581,10 +4581,28 @@ struct Model::Impl {
         // [port] DS4_FLOW_TRACE=1: which expert slot the flow is on, and a note when a slot's last use has not
         // finished after 20 s - the shape of the stall the 4K prompt hits (a hung kernel, no output otherwise)
         const bool flow_trace = std::getenv("DS4_FLOW_TRACE") != nullptr;
+        const bool trace_items = std::getenv("DS4_FLOW_TRACE_ITEMS") != nullptr;   // [lead] one line an expert: slow
         int trace_wait_s = 0;
+        // [lead] DS4_RING_TLOG: what the producer thread spends waiting - the 2 ms poll on a ring slot's last use
+        // (it.direct) and the breaks where a slot is still being read (the else branch).  A long one here is the
+        // stall: print it as it happens (the first 20) and the totals at exit.
+        static const bool ring_tlog = std::getenv("DS4_RING_TLOG") != nullptr;
+        static std::atomic<long long> rt_n{0}, rt_ms_sum{0}, rt_ms_max{0}, rt_breaks{0};
+        static std::mutex rt_mu;
+        static bool rt_reg = false;
+        if (ring_tlog) {
+            std::lock_guard<std::mutex> lk(rt_mu);
+            if (!rt_reg) {
+                rt_reg = true;
+                std::atexit([] {
+                    std::fprintf(stderr, "ring_tlog: %lld slot waits, %.0f ms in all, worst %lld ms; %lld breaks\n",
+                                 (long long) rt_n, (double) rt_ms_sum, (long long) rt_ms_max, (long long) rt_breaks);
+                });
+            }
+        }
         while (c.n_read < end) {
             Chunk::Item& it = fit(c, c.n_read);
-            if (flow_trace)
+            if (trace_items)
                 std::fprintf(stderr, "ds4 flow: item %zu/%zu layer %d expert %d chunk %d ring %zu\n", c.n_read, end,
                              it.il, it.e, it.k, (size_t) c.ring_n), std::fflush(stderr);
             if (it.after >= 0) {   // layer-major: a slot's expert copied out of it once its reader is done; a slot
@@ -4598,7 +4616,10 @@ struct Model::Impl {
                         ++c.lc_chk;
                     wait = c.lc_chk <= (size_t) it.after;
                 }
-                if (wait) break;
+                if (wait) {
+                    if (ring_tlog) ++rt_breaks;
+                    break;
+                }
             }
             if (it.direct) {
                 const size_t R = (size_t) c.ring_n, r = c.n_read % R;
@@ -4616,7 +4637,7 @@ struct Model::Impl {
                             return v != nullptr ? std::atoi(v) : 180000;
                         }();
                         const auto t0 = std::chrono::steady_clock::now();
-                        for (;;) {   // (poll: this toolchain's sycl::event has no wait_for)
+                        for (;;) {   // (poll: this toolchain's sycl::event has no wait_for)   [lead] DS4_RING_TLOG times it
                             if (c.ring_free[r]->get_info<sycl::info::event::command_execution_status>() ==
                                 sycl::info::event_command_status::complete)
                                 break;
@@ -4629,6 +4650,17 @@ struct Model::Impl {
                             std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         }
                         CK(DPCT_CHECK_ERROR(c.ring_free[r]->wait_and_throw()));
+                        if (ring_tlog) {
+                            const long long ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            ++rt_n;
+                            rt_ms_sum += ms;
+                            long long prev = rt_ms_max.load();
+                            while (ms > prev && !rt_ms_max.compare_exchange_weak(prev, ms)) {}
+                            if (ms >= 50 && rt_n.load() <= 20)
+                                std::fprintf(stderr, "ring_tlog: slot %zu waited %lld ms (item %zu, layer %d)\n",
+                                             r, ms, c.n_read, it.il), std::fflush(stderr);
+                        }
                     }
                 }
                 const Layer& l = L[(size_t) it.il];
