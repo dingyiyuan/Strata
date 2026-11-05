@@ -398,3 +398,35 @@ soak：`--dspark on`、`--vram-experts 1.0`、200 个真实多样请求、`DS4_P
 嫌疑：`--vram-experts 1.0` 把显存钉满（剩 596 MiB）后，每层的专家要么走环形缓冲换入换出（`swaps` 持续增长），
 要么走 PCIe 暂存，专家 GEMM 就等这个搬运。下一步要量的是**每层专家搬运的字节数和耗时**（ring 换入 vs PCIe 暂存），
 以及 `--vram-experts 1.0` 与 0.5 在同一个请求上的 `swaps` 增速对比。
+
+## 18. 目标里那个 1 s/token 的车道等待，现场抓到了（2026-11-05 13:40）
+
+同一套 3 请求复现（vram 1.0、`--mmap-experts on`、`--profile-readonly`），第 1 个请求 **274 s / 47 token = 0.19 tok/s**：
+
+```
+ds4 prof decode per token (avg of 128): ... cpu-lane wait 1034.39 ms  down+post 1174.94 ms ...
+ds4 host: 4076.21 ms/token in the layers
+ds4 dspark split: verify 2309.3 | of it inside the layers 2250.0 | rest 59.3 ms/round
+ds4 dspark: 56 rounds | offered 83, accepted 42 (50.6%) | draft 229.2 ms/round, T=2 | 1.75 tokens a round
+ds4 dspark vol: swaps 345 (不变)   ← 交付里没有专家换入换出
+ds4 prof window per LAYER: total 3.50 ms/layer   ← 每层 GPU 事件完全正常
+```
+
+这就是目标里描述的那个形态，一次抓全：
+
+- **`cpu-lane wait` 1034 ms/token**（车道在等），`down+post` 1175 ms；
+- **草稿慢 30 倍**：`draft 229.2 ms/轮`（健康 7.7），`T=2`、接受率 50.6%；
+- **`swaps` 全程 345 不变** → 不是专家换入换出；
+- 每层 GPU 事件表 **3.50 ms/layer 完全正常** —— 所以"层内变慢"的解释只在某些轮次成立，这次时间花在**车道与草稿**这两处。
+
+**由此排除的假设（都是实测否掉）**：
+1. 环形槽 2 ms 轮询（`ring_tlog: 0 waits`）；
+2. 专家剖面漂移（`--expert-profile none` 与 `--profile-readonly` 表现一样：26–33 tok/s）；
+3. 显存档位阈值（`--vram-experts 0.5` 也会掉：0.26 tok/s 起手）；
+4. `swaps`/专家换入换出（掉速时 146–345，健康时 245–424，反而更少）；
+5. 磁盘/内存（掉速那刻 `read_bytes` 不动）。
+
+**剩下的唯一共同点**：车道（`serve_lane`，24 线程、专家原地读）和 drafter（GPU 小 block）**同时**慢 20–30 倍，
+而窗口的专家 GEMM 正常。两个都不碰磁盘、不碰 ring，唯一共用的资源是 **host 内存/页缓存与 PCIe**。
+下一步就量这两个：车道每个专家的耗时分解（prep/gate+up/down 已有 prof）在掉速时的值，以及 drafter 一轮里
+主机侧的每一段（`mv` 已报 15 ms/window，正常）。
