@@ -11,7 +11,7 @@ import json, os, re, signal, socket, subprocess, sys, time, urllib.request
 
 VRAM, TAG = sys.argv[1], sys.argv[2]
 EXTRA = sys.argv[3:]
-OUT = f"/tmp/repro_{TAG}"
+OUT = os.environ.get("R3_OUT_DIR", f"/tmp/repro_{TAG}")
 PROD = "/data/models/dsv41-iq2xxs-pack-real/strata-server.json"
 PACK = "/data/models/dsv41-iq2xxs-pack-mtp2"
 TIMEOUT = int(os.environ.get("R3_TIMEOUT", "90"))
@@ -100,7 +100,7 @@ def main():
     nq = int(os.environ.get("R3_NQ", str(len(QS))))
     for r in range(1, nq + 1):
         q = QS[(r - 1) % len(QS)]
-        body = {"model": "m", "messages": [{"role": "user", "content": q}], "max_tokens": 128, "temperature": 0}
+        body = {"model": "m", "messages": [{"role": "user", "content": q}], "max_tokens": int(os.environ.get("R3_MAXTOK", "128")), "temperature": 0}
         rq = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=json.dumps(body).encode(),
                                     headers={"Content-Type": "application/json", "Authorization": "Bearer k"})
         t1 = time.time()
