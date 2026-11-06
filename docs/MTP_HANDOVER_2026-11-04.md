@@ -493,3 +493,50 @@ ds4 prof window per LAYER: total 3.50 ms/layer   ← 每层 GPU 事件完全正�
 
 **结论：根因确认，修复有效。** 死锁 → 慢。默认 `--cpu-threads`（物理核）下车道够快，背压几乎不阻塞
 （前面 30 个请求的 A 臂就是证据：0 次掉速、15–23 tok/s）。
+
+## 20. Upstream v0.2.11 parity sweep (2026-11-06, this session)
+
+v0.2.11 released 2026-11-05 12:49Z, 24 minutes before Niko1221 closed our benchmark PR #5047
+(the results went to the website's benchmarks page, not the repository). 205 commits, 300
+files between v0.2.10 and v0.2.11. Of the nine SYCL-touching files, **one** mattered here.
+
+### Applied: Q5_0 expert dot (upstream `aa678f10`, commit `d0c4a0a0`)
+
+`vec_dot_q5_0_q8_1` in `sycl/src/kernels/cuda/iq_kernels.dp.cpp` carried the pre-0214 formula:
+the constant -16 per-weight offset was taken off the q8_1 block's `ds.y` (the sum of the
+ORIGINAL activations). Upstream changed it to multiply the sum of the QUANTIZED activations
+(`dp4a` with 0x01010101, times d8), like the Q5_1 and Q4_0 paths: `d5 * d8 * (sumi - 16 * sumu)`.
+
+Their reason: the original sum does not see the activations' rounding, which the experts'
+SwiGLU outputs (not zero-mean) make large. Whole-expert error with Q5_0 in the down projection
+was 2.1e-2 .. 3.1e-2 against 1.2e-2 for every other down type.
+
+**But the effect on this machine is zero**: the dsv41 engine's expert types are IQ1_M, IQ2_XXS,
+IQ2_XS, IQ3_XXS and IQ3_S (`sycl/src/dsv41/ds4_iq.dp.cpp:49-59`); `grep -rn "Q5_0" sycl/src/dsv41/`
+returns nothing. The fix is carried for parity with upstream, not for speed.
+
+### Not applicable
+
+- **#5086** (SYCL server `engine_args` announce signature): `sycl/serve/server_intel.py` here has
+  no `engine_args` wrapper at all, so the broken call path does not exist in this tree.
+- **#4971 / #5111** (unlisted Battlemage id counts as an Arc; an integrated GPU no longer outvotes a
+  discrete card): launcher/Control side, not in this tree.
+- Everything else in 0.2.11 is AMD 4x R9700 split engine, NVIDIA MMQ / 32768 prompt chunks,
+  FP16 weight cache, small-card layer-split walk, or Unsloth Qwen3.8 files.
+
+### Found but NOT applied: the nine Battlemage SYCL decode switches
+
+Upstream `8fffe81d` / `4a7bb1d0` turn on, by default for Battlemage devices, the measured-gain
+subset of glorysdj's PR #4185. **None of the nine exist in this tree** (`grep -rl` = 0 files for
+each of MMVQ_SHAPE_RPW, IQ2S/IQ3XXS/IQ3S_GU_ROW_REUSE, GR_LO_REUSE, ATTN_MERGE_ACTIVE,
+IQ4NL_DOWN_SLM, RESIDENT_PLAN_COMPACT, GDN_QK_REG, Q6_SHAPE_GRF, GR_REDUCE_ILP).
+
+PR #4185's own numbers, measured on **one Arc Pro B70** (the same card as here), oneAPI 2026.1,
+AOT bmg-g31, Qwen3.8 GSQ/RCO IQ3_S with streaming experts: engine decode 64.20 -> 69.70 tok/s
+(+8.57%), TPOT 15.55 -> 14.33 ms, prefill unchanged. It is a **draft with 0 comments and no move
+since 2026-10-29**, and the author states scope agreement has not been obtained.
+
+That is the one lead here big enough to matter, and it is a separate project: it needs the iq4_lut
+header (absent here), touches ~700 lines across six kernel files, and its baseline is upstream's
+Qwen path with `--stream-experts`, not this dsv41 engine. Porting it onto dsv41 has to be measured
+here, not assumed from their Qwen numbers.
