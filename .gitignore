@@ -100,3 +100,6 @@ node_modules/
 ds4-slots/
 *.o
 *.yaml
+sycl/tools/bench/ze_bw_compress
+sycl/tools/bench/ze_compress_test
+sycl/tools/bench/ze_ext_query
