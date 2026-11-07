@@ -251,6 +251,10 @@ int main(int argc, char** argv) {
                 (ssize_t) ((size_t) drb * (size_t) t.rows)) {
                 std::lock_guard<std::mutex> lk(mu);
                 errors.push_back("short write " + t.name);
+            } else {
+                // (keep our own 176 GB of output out of the page cache so it does not evict the input shards)
+                ::posix_fadvise(fd_out, (off_t) placed[i].second, (off_t) ((size_t) drb * (size_t) t.rows),
+                                POSIX_FADV_DONTNEED);
             }
             ::close(fd_in);
             const size_t n = done.fetch_add(1) + 1;

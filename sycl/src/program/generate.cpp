@@ -6092,6 +6092,9 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
+    std::fprintf(stderr, "ds4 token-graph preconditions: no_capture=%d no_token_graph=%d layer_dump=%d half_dump=%d hit_ok=%d native_pack=%d multi_gpu=%d\n",
+                 (int) o.no_capture, (int) o.no_token_graph, (int) (layer_dump != nullptr), (int) (half_dump != nullptr),
+                 (int) (hit_fn == nullptr || thits.on()), (int) native_pack, (int) multi_gpu);
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,

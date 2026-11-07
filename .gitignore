@@ -95,3 +95,8 @@ node_modules/
 /build-spark/
 /build-vision-spark/
 /.venv-build/
+
+# --- 本地临时（2026-11-07 交接整理）---
+ds4-slots/
+*.o
+*.yaml

@@ -31,6 +31,8 @@
 #include <cmath>
 
 namespace strata::ds4 {
+
+long long g_wait_seq_calls = 0;   // [overnight] device waits submitted
 namespace {
 
 constexpr int kThreads = 256;
@@ -4362,6 +4364,8 @@ void route_ahead(const float *logits, const float *bias, int n, int m, int T,
                           bias, n, m, req, off);
 }
 void wait_seq(const unsigned *seq_ptr, unsigned seq, dpct::queue_ptr s) {
+    ++g_wait_seq_calls;   // [overnight] audit: how many device waits a token submits
+
 #if defined(STRATA_METAL)
     // nothing is published, so nothing is waited for: the CUDA path spins until the host's prefetcher acknowledges
     (void) seq_ptr; (void) seq; (void) s;
