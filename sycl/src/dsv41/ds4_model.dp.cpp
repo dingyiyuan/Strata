@@ -55,6 +55,8 @@ extern "C" void ds4_busy_end();
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1042,134 +1044,221 @@ struct WinPlan {
 // ------------------------------------------------------------------ the allocation probe
 // DS4_DALLOC_PROBE=1 prints what the runtime really offers and exits (no pack, no model):
 //     DS4_DALLOC_PROBE=1 build-sycl-jit/strata-dsv41 --pack anywhere
-// It goes to stderr with a landmark before every step and flushes, because the interesting failure is a crash: an
-// abort inside the loader leaves a stdio buffer unflushed, which is how a probe can "print nothing" and still have
-// been running.  Pure SYCL first (get_devices / the attributes / four allocation paths on the default device), the
-// dpct layer second (its device_count, its devices, its in-order queue) - so a crash says which layer it was in.
+// Everything goes to stderr with a landmark *before* each step and is flushed - the interesting failure is a crash, and
+// an abort inside NEO never flushes stdio, which is how a probe can "print nothing" and still have been running.
+// Order: the SYCL layer (devices, attributes, device allocations), then the dpct layer (its devices, its queues, how
+// many distinct contexts exist), then the USM shared permutations - each in a forked child, because NEO's page-fault
+// memory manager aborts the process (cpu_page_fault_memory_manager.cpp) and one abort must not hide the other rows.
+static void probe_landmark(const char* m) { std::fprintf(stderr, "probe: %s\n", m); std::fflush(stderr); }
+
 template <class F>
-static int probe_attr(const sycl::device& d, const char* what, F Q) {
-    try { return (int) Q(d); } catch (std::exception& e) {
+static double probe_num(const sycl::device& d, const char* what, F f) {
+    try {
+        return (double) f(d);
+    } catch (std::exception& e) {
         std::fprintf(stderr, "probe:   %s threw: %s\n", what, e.what());
     } catch (...) {
         std::fprintf(stderr, "probe:   %s threw (not std::exception)\n", what);
     }
-    return -1;
+    std::fflush(stderr);
+    return -1.0;
+}
+
+// one allocation, zeroed and waited; false (and the runtime's message) when it cannot be
+static bool probe_alloc(const char* label, int how, size_t b, sycl::queue& q) {
+    std::fprintf(stderr, "probe:   %6.0f MiB %-26s ", (double) b / 1048576.0, label);
+    std::fflush(stderr);
+    void* p = nullptr;
+    try {
+        switch (how) {
+            case 0: p = sycl::malloc_device(b, q); break;
+            case 1: p = sycl::malloc_device(b, q.get_device(), q.get_context(), sycl::property_list{}); break;
+            case 2: p = sycl::aligned_alloc_device((size_t) 64, b, q.get_device(), q.get_context(), sycl::property_list{}); break;
+            default: p = sycl::malloc_shared(b, q); break;
+        }
+        if (p == nullptr) { std::fprintf(stderr, "null\n"); std::fflush(stderr); return false; }
+        q.memset(p, 0, b).wait_and_throw();
+        std::fprintf(stderr, "%p memset OK\n", p);
+    } catch (std::exception& e) {
+        std::fprintf(stderr, "FAILED: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "FAILED (not std::exception)\n");
+    }
+    std::fflush(stderr);
+    if (p != nullptr) { try { sycl::free(p, q); } catch (...) {} }
+    return p != nullptr;
+}
+
+// ---- the permutations, each run in its own child so an abort is a row, not the end of the probe
+namespace probe_child {
+static sycl::device dev;
+static void on_abort(int) {
+    std::fprintf(stderr, "probe:   [child] SIGABRT - the runtime aborted (see its line above)\n");
+    std::fflush(stderr);
+    _exit(134);
+}
+static void device_then_shared() {
+    sycl::queue q{dev, sycl::property::queue::in_order{}};
+    probe_landmark("child: device 1 MiB");
+    if (!probe_alloc("device (queue)", 0, 1u << 20, q)) return;
+    probe_landmark("child: device freed, shared 1 MiB next");
+    probe_alloc("shared after device", 3, 1u << 20, q);
+}
+static void shared_first() {
+    sycl::queue q{dev, sycl::property::queue::in_order{}};
+    probe_landmark("child: shared 1 MiB (nothing before it)");
+    probe_alloc("shared first", 3, 1u << 20, q);
+}
+static void shared_after_dpct() {
+    probe_landmark("child: dpct queue, a dpct device alloc, then shared");
+    sycl::queue& dq = dpct::get_in_order_queue();
+    probe_alloc("dpct queue device", 0, 1u << 20, dq);
+    probe_alloc("dpct queue shared", 3, 1u << 20, dq);
+}
+static void shared_sixteen() {
+    sycl::queue q{dev, sycl::property::queue::in_order{}};
+    probe_landmark("child: shared 16 MiB");
+    probe_alloc("shared 16 MiB", 3, 16u << 20, q);
+}
+static void shared_threaded() {
+    probe_landmark("child: shared 1 MiB from a thread pool's worker");
+    sycl::queue q{dev, sycl::property::queue::in_order{}};
+    std::thread([&] { probe_alloc("shared (worker thread)", 3, 1u << 20, q); }).join();
+}
+}  // namespace probe_child
+
+static void probe_child_run(const char* name, void (*fn)(void)) {
+    std::fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGABRT, probe_child::on_abort);
+        std::fprintf(stderr, "probe: [%s] child pid %d\n", name, (int) getpid());
+        std::fflush(stderr);
+        try { fn(); } catch (std::exception& e) { std::fprintf(stderr, "probe:   child threw: %s\n", e.what()); }
+          catch (...) { std::fprintf(stderr, "probe:   child threw (...)\n"); }
+        std::fflush(stderr);
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) { std::fprintf(stderr, "probe: [%s] waitpid failed\n", name); return; }
+    if (WIFSIGNALED(st))
+        std::fprintf(stderr, "probe: [%s] -> died on signal %d%s\n", name, WTERMSIG(st),
+                     WTERMSIG(st) == SIGABRT ? " (abort)" : WTERMSIG(st) == SIGSEGV ? " (segv)" : "");
+    else
+        std::fprintf(stderr, "probe: [%s] -> exit %d%s\n", name, WEXITSTATUS(st),
+                     WEXITSTATUS(st) == 134 ? " (the runtime aborted)" : "");
+    std::fflush(stderr);
 }
 
 static void probe_allocations() {
     std::set_terminate([] {
-        std::fprintf(stderr, "probe: std::terminate reached (an uncaught throw, or a noexcept violation)\n");
+        std::fprintf(stderr, "probe: std::terminate reached (uncaught throw / noexcept violation)\n");
         std::fflush(stderr);
         std::abort();
     });
-    const auto L = [](const char* m) { std::fprintf(stderr, "probe: %s\n", m); std::fflush(stderr); };
-    L("start (sycl layer next)");
+    probe_landmark("start (sycl layer next)");
     std::vector<sycl::device> ds;
-    try {
-        ds = sycl::device::get_devices();
-        std::fprintf(stderr, "probe: get_devices() -> %zu\n", ds.size());
-        std::fflush(stderr);
-    } catch (std::exception& e) {
-        std::fprintf(stderr, "probe: get_devices() threw: %s\n", e.what());
-        std::fflush(stderr);
-    } catch (...) {
-        L("get_devices() threw (not std::exception)");
-    }
+    try { ds = sycl::device::get_devices(); std::fprintf(stderr, "probe: get_devices() -> %zu\n", ds.size()); }
+    catch (std::exception& e) { std::fprintf(stderr, "probe: get_devices() threw: %s\n", e.what()); }
+    catch (...) { probe_landmark("get_devices() threw (not std::exception)"); }
+    std::fflush(stderr);
     for (size_t i = 0; i < ds.size(); ++i) {
-        std::fprintf(stderr, "probe: [%zu] ", i);
-        std::fflush(stderr);
-        try {
-            std::fprintf(stderr, "'%s'", ds[i].get_info<sycl::info::device::name>().c_str());
-        } catch (...) { std::fprintf(stderr, "(name threw)"); }
-        std::fprintf(stderr, " | global %.2f GiB | max_mem_alloc %.2f MiB | usm dev %d shared %d host %d system %d"
-                             " | cpu %d gpu %d | fp16 %d | fp64 %d\n",
-                     (double) probe_attr(ds[i], "global_mem_size", [](auto& d) { return d.template get_info<sycl::info::device::global_mem_size>(); }) / 1073741824.0,
-                     (double) probe_attr(ds[i], "max_mem_alloc_size", [](auto& d) { return d.template get_info<sycl::info::device::max_mem_alloc_size>(); }) / 1048576.0,
-                     probe_attr(ds[i], "usm_device", [](auto& d) { return d.has(sycl::aspect::usm_device_allocations); }),
-                     probe_attr(ds[i], "usm_shared", [](auto& d) { return d.has(sycl::aspect::usm_shared_allocations); }),
-                     probe_attr(ds[i], "usm_host", [](auto& d) { return d.has(sycl::aspect::usm_host_allocations); }),
-                     probe_attr(ds[i], "usm_system", [](auto& d) { return d.has(sycl::aspect::usm_system_allocations); }),
-                     probe_attr(ds[i], "is_cpu", [](auto& d) { return d.is_cpu(); }),
-                     probe_attr(ds[i], "is_gpu", [](auto& d) { return d.is_gpu(); }),
-                     probe_attr(ds[i], "fp16", [](auto& d) { return d.has(sycl::aspect::fp16); }),
-                     probe_attr(ds[i], "fp64", [](auto& d) { return d.has(sycl::aspect::fp64); }));
+        const sycl::device& d = ds[i];
+        try { std::fprintf(stderr, "probe: [%zu] '%s'", i, d.get_info<sycl::info::device::name>().c_str()); }
+        catch (...) { std::fprintf(stderr, "probe: [%zu] (name threw)", i); }
+        std::fprintf(stderr, " | global %.2f GiB | max_mem_alloc %.2f MiB | usm dev %d shared %d host %d system %d | "
+                             "cpu %d gpu %d | fp16 %d fp64 %d\n",
+                     probe_num(d, "global_mem_size", [](auto& x) { return x.template get_info<sycl::info::device::global_mem_size>(); }) / 1073741824.0,
+                     probe_num(d, "max_mem_alloc_size", [](auto& x) { return x.template get_info<sycl::info::device::max_mem_alloc_size>(); }) / 1048576.0,
+                     (int) probe_num(d, "usm_device", [](auto& x) { return x.has(sycl::aspect::usm_device_allocations); }),
+                     (int) probe_num(d, "usm_shared", [](auto& x) { return x.has(sycl::aspect::usm_shared_allocations); }),
+                     (int) probe_num(d, "usm_host", [](auto& x) { return x.has(sycl::aspect::usm_host_allocations); }),
+                     (int) probe_num(d, "usm_system", [](auto& x) { return x.has(sycl::aspect::usm_system_allocations); }),
+                     (int) probe_num(d, "is_cpu", [](auto& x) { return x.is_cpu(); }),
+                     (int) probe_num(d, "is_gpu", [](auto& x) { return x.is_gpu(); }),
+                     (int) probe_num(d, "fp16", [](auto& x) { return x.has(sycl::aspect::fp16); }),
+                     (int) probe_num(d, "fp64", [](auto& x) { return x.has(sycl::aspect::fp64); }));
         std::fflush(stderr);
     }
-    // the default device, alone, then the four allocation paths at three sizes
-    L("before default_selector_v");
-    sycl::device dev{};
-    bool have_dev = false;
-    try { dev = sycl::device{sycl::default_selector_v}; have_dev = true; L("default_selector_v ok"); }
+    probe_landmark("before default_selector_v");
+    bool have = false;
+    try { probe_child::dev = sycl::device{sycl::default_selector_v}; have = true; probe_landmark("default_selector_v ok"); }
     catch (std::exception& e) { std::fprintf(stderr, "probe: default_selector_v threw: %s\n", e.what()); }
-    catch (...) { L("default_selector_v threw (not std::exception)"); }
-    if (have_dev) {
+    catch (...) { probe_landmark("default_selector_v threw (not std::exception)"); }
+    std::fflush(stderr);
+    if (have) {
         try {
             std::fprintf(stderr, "probe: default device '%s', max_mem_alloc %.2f MiB\n",
-                         dev.get_info<sycl::info::device::name>().c_str(),
-                         (double) dev.get_info<sycl::info::device::max_mem_alloc_size>() / 1048576.0);
-        } catch (...) { L("default device attributes threw"); }
+                         probe_child::dev.get_info<sycl::info::device::name>().c_str(),
+                         (double) probe_child::dev.get_info<sycl::info::device::max_mem_alloc_size>() / 1048576.0);
+        } catch (...) { probe_landmark("default device attributes threw"); }
         std::fflush(stderr);
-        L("before the queues");
+
+        // the SYCL layer: a fresh in-order queue, device allocations at three sizes
+        probe_landmark("before the fresh in-order queue");
         sycl::queue q0;
-        try { q0 = sycl::queue{dev, sycl::property::queue::in_order{}}; L("queue ok"); }
+        bool q_ok = false;
+        try { q0 = sycl::queue{probe_child::dev, sycl::property::queue::in_order{}}; q_ok = true; probe_landmark("queue ok"); }
         catch (std::exception& e) { std::fprintf(stderr, "probe: queue threw: %s\n", e.what()); }
-        catch (...) { L("queue threw (not std::exception)"); }
-        const size_t sizes[] = {1u << 20, 16u << 20, 64u << 20};
-        for (size_t b : sizes) {
-            for (int how = 0; how < 4; ++how) {
-                const char* nm = how == 0 ? "malloc_device(queue)" : how == 1 ? "malloc_device(dev,ctx)"
-                                : how == 2 ? "aligned_alloc_device" : "malloc_shared";
-                std::fprintf(stderr, "probe: %6.0f MiB %-24s ", (double) b / 1048576.0, nm);
-                std::fflush(stderr);
-                void* p = nullptr;
-                try {
-                    switch (how) {
-                        case 0: p = sycl::malloc_device(b, q0); break;
-                        case 1: p = sycl::malloc_device(b, q0.get_device(), q0.get_context(), sycl::property_list{}); break;
-                        case 2: p = sycl::aligned_alloc_device((size_t) 64, b, q0.get_device(), q0.get_context(), sycl::property_list{}); break;
-                        default: p = sycl::malloc_shared(b, q0); break;
-                    }
-                    if (p == nullptr) { std::fprintf(stderr, "null\n"); continue; }
-                    q0.memset(p, 0, b).wait_and_throw();
-                    std::fprintf(stderr, "%p memset OK\n", p);
-                } catch (std::exception& e) {
-                    std::fprintf(stderr, "FAILED: %s\n", e.what());
-                } catch (...) {
-                    std::fprintf(stderr, "FAILED (not std::exception)\n");
-                }
-                std::fflush(stderr);
-                if (p != nullptr) { try { sycl::free(p, q0); } catch (...) {} }
+        catch (...) { probe_landmark("queue threw (not std::exception)"); }
+        if (q_ok) {
+            for (size_t b : {(size_t) (1u << 20), (size_t) (16u << 20), (size_t) (64u << 20)}) {
+                probe_alloc("malloc_device(queue)", 0, b, q0);
+                probe_alloc("malloc_device(dev,ctx)", 1, b, q0);
+                probe_alloc("aligned_alloc_device", 2, b, q0);
             }
         }
-    }
-    // the dpct layer
-    L("before dpct::device_count()");
-    unsigned n = 0;
-    try { n = dpct::device_count(); std::fprintf(stderr, "probe: dpct device_count() = %u\n", n); }
-    catch (std::exception& e) { std::fprintf(stderr, "probe: dpct::device_count threw: %s\n", e.what()); }
-    catch (...) { L("dpct::device_count threw (not std::exception)"); }
-    std::fflush(stderr);
-    for (unsigned i = 0; i < n; ++i) {
+        // the dpct layer, and how many distinct contexts the process holds
+        probe_landmark("before dpct::device_count()");
+        unsigned n = 0;
+        try { n = dpct::device_count(); std::fprintf(stderr, "probe: dpct device_count() = %u\n", n); }
+        catch (std::exception& e) { std::fprintf(stderr, "probe: dpct::device_count threw: %s\n", e.what()); }
+        catch (...) { probe_landmark("dpct::device_count threw (not std::exception)"); }
+        std::fflush(stderr);
+        for (unsigned i = 0; i < n && i < 8; ++i) {
+            try {
+                auto& dv = dpct::get_device(i);
+                std::fprintf(stderr, "probe: dpct [%u] '%s' | max_mem_alloc %.2f MiB | gpu %d cpu %d\n", i,
+                             dv.get_info<sycl::info::device::name>().c_str(),
+                             (double) dv.get_info<sycl::info::device::max_mem_alloc_size>() / 1048576.0,
+                             (int) dv.is_gpu(), (int) dv.is_cpu());
+            } catch (std::exception& e) { std::fprintf(stderr, "probe: dpct [%u] threw: %s\n", i, e.what()); }
+              catch (...) { std::fprintf(stderr, "probe: dpct [%u] threw (...)\n", i); }
+            std::fflush(stderr);
+        }
+        probe_landmark("before dpct::select_device(0) / get_in_order_queue()");
+        std::vector<std::pair<const char*, sycl::context>> ctxs;
         try {
-            auto& dv = dpct::get_device(i);
-            std::fprintf(stderr, "probe: dpct [%u] '%s' | max_mem_alloc %.2f MiB | gpu %d cpu %d\n", i,
-                         dv.get_info<sycl::info::device::name>().c_str(),
-                         (double) dv.get_info<sycl::info::device::max_mem_alloc_size>() / 1048576.0,
-                         (int) dv.is_gpu(), (int) dv.is_cpu());
-        } catch (std::exception& e) { std::fprintf(stderr, "probe: dpct [%u] threw: %s\n", i, e.what()); }
-          catch (...) { std::fprintf(stderr, "probe: dpct [%u] threw (not std::exception)\n", i); }
+            dpct::select_device(0);
+            sycl::queue& dq = dpct::get_in_order_queue();
+            std::fprintf(stderr, "probe: dpct in-order queue '%s', in_order %d\n",
+                         dq.get_device().get_info<sycl::info::device::name>().c_str(), (int) dq.is_in_order());
+            ctxs.push_back({"dpct in-order queue", dq.get_context()});
+            ctxs.push_back({"dpct current device", dpct::get_current_device().get_context()});
+        } catch (std::exception& e) { std::fprintf(stderr, "probe: dpct queue threw: %s\n", e.what()); }
+          catch (...) { probe_landmark("dpct queue threw (...)"); }
+        try { ctxs.push_back({"sycl::context(dev)", sycl::context(probe_child::dev)}); } catch (...) {}
+        try { ctxs.push_back({"a fresh queue's", sycl::queue{probe_child::dev, sycl::property::queue::in_order{}}.get_context()}); } catch (...) {}
+        std::fprintf(stderr, "probe: %zu contexts collected; equality matrix (1 = the same context):\n", ctxs.size());
+        for (size_t i = 0; i < ctxs.size(); ++i) {
+            std::fprintf(stderr, "probe:   %-22s", ctxs[i].first);
+            for (size_t j = 0; j < ctxs.size(); ++j) {
+                int eq = -1;
+                try { eq = (int) (ctxs[i].second == ctxs[j].second); } catch (...) {}
+                std::fprintf(stderr, " %2d", eq);
+            }
+            std::fprintf(stderr, "\n");
+        }
         std::fflush(stderr);
     }
-    L("before dpct::select_device(0) / get_in_order_queue()");
-    try {
-        dpct::select_device(0);
-        sycl::queue& dq = dpct::get_in_order_queue();
-        std::fprintf(stderr, "probe: dpct queue '%s', in_order %d, context of its device %d\n",
-                     dq.get_device().get_info<sycl::info::device::name>().c_str(), (int) dq.is_in_order(),
-                     (int) (dq.get_context() == sycl::context(dq.get_device())));
-    } catch (std::exception& e) { std::fprintf(stderr, "probe: dpct queue threw: %s\n", e.what()); }
-      catch (...) { L("dpct queue threw (not std::exception)"); }
-    L("done");
+    // the shared permutations, last and each in its own child
+    probe_landmark("before the shared permutations (forked children)");
+    probe_child_run("shared-first", probe_child::shared_first);
+    probe_child_run("device-then-shared", probe_child::device_then_shared);
+    probe_child_run("shared-after-dpct", probe_child::shared_after_dpct);
+    probe_child_run("shared-16MiB", probe_child::shared_sixteen);
+    probe_child_run("shared-worker-thread", probe_child::shared_threaded);
+    probe_landmark("done");
 }
 
 extern "C" int ds4_alloc_probe(void) {
@@ -2162,10 +2251,10 @@ struct Model::Impl {
             if (v == nullptr) { how = "malloc_device(dev,ctx)"; v = sycl::malloc_device(b, aq.get_device(), aq.get_context(), sycl::property_list{}); }
             if (v == nullptr) { how = "aligned_alloc_device"; v = sycl::aligned_alloc_device((size_t) 64, b, aq.get_device(), aq.get_context(), sycl::property_list{}); }
             if (v == nullptr) {
-                how = "malloc_shared";
-                v = sycl::malloc_shared(b, aq);
+                how = "malloc_host";
+                v = sycl::malloc_host(b, aq);
                 if (v != nullptr)
-                    std::fprintf(stderr, "ds4: [alloc] %zu B came from the SHARED pool (no device allocation on '%s')\n",
+                    std::fprintf(stderr, "ds4: [alloc] %zu B came from the HOST pool (no device allocation on '%s')\n",
                                  b, aq.get_device().get_info<sycl::info::device::name>().c_str());
             }
         } catch (std::exception& e) {
@@ -2248,8 +2337,23 @@ struct Model::Impl {
         void* v = nullptr;
         dpct::select_device(d.id);
         const size_t b = align256(n * sizeof(T));
-        if (DPCT_CHECK_ERROR(v = (void *)sycl::malloc_shared(b, dpct::get_in_order_queue())) != 0) {
-            err = "ring allocation (" + std::to_string(b >> 20) + " MiB, USM shared) failed";
+        // USM HOST first, the shared pool only if host refuses: on this oneAPI/NEO build a USM shared allocation aborts
+        // the process in the runtime's page-fault memory manager (cpu_page_fault_memory_manager.cpp) once dpct has
+        // created its contexts - and a host allocation is what these buffers need anyway (the host writes them, the
+        // device reads them; the engine's pinned tables are allocated the same way).
+        try { v = sycl::malloc_host(b, dpct::get_in_order_queue()); } catch (std::exception& e) {
+            std::fprintf(stderr, "ds4: [alloc] host %zu MiB failed: %s\n", b >> 20, e.what());
+            v = nullptr;
+        }
+        if (v == nullptr) {
+            std::fprintf(stderr, "ds4: [alloc] %zu MiB falling back to the USM SHARED pool (the host pool refused)\n", b >> 20);
+            try { v = sycl::malloc_shared(b, dpct::get_in_order_queue()); } catch (std::exception& e) {
+                std::fprintf(stderr, "ds4: [alloc] shared %zu MiB failed: %s\n", b >> 20, e.what());
+                v = nullptr;
+            }
+        }
+        if (v == nullptr) {
+            err = "ring allocation (" + std::to_string(b >> 20) + " MiB, USM host/shared) failed";
             return false;
         }
         if (DPCT_CHECK_ERROR(d.st->memset(v, 0, b)) != 0 || DPCT_CHECK_ERROR(d.st->wait()) != 0) {
