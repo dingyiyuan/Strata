@@ -182,7 +182,18 @@ def load_dense_adapt():
     return mod
 
 
-def geometry(kv: dict, vocab: int) -> dict:
+def _layers_with(names, suffix: str):
+    """The layers of the GGUF that hold a tensor matching `blk.<N>.module` (module: a regex on the part after blk.N.)."""
+    pat = re.compile(r"^blk\.(\d+)\." + suffix + r"$")
+    out = []
+    for n in names:
+        m = pat.match(n)
+        if m:
+            out.append(int(m.group(1)))
+    return sorted(set(out))
+
+
+def geometry(kv: dict, vocab: int, names=()) -> dict:
     """config.json's text_config names (what the engine reads) from the GGUF's deepseek41.* keys."""
     a = kv["general.architecture"]
 
@@ -200,12 +211,22 @@ def geometry(kv: dict, vocab: int) -> dict:
     #    满足 ds4_model.dp.cpp 里 "ratio > 0 必须有同 ratio 的前置 kv source" 校验。
     _kv = list(g("attention.kv_source_layers", []))
     _ix = list(g("attention.indexer.source_layers", []))
+    # A GGUF that does not declare them: the layers that actually CARRY the compressed KV / the indexer are the sources -
+    # `blk.N.attn_compressor_kv` and `blk.N.indexer.attn_q_b` exist only on them (DeepSeek-V4.1's own config says
+    # kv_source = [2, 8, 14, 20] and indexer sources = [2, 8, 14, 20, 24, 28, 32, 36], the same 40-layer layout).  Marking
+    # every compressed layer a source (the first naive rule) makes the engine look for compressors the quant never had:
+    # "layers.3.attn.compressor.wkv: not an EXL3 matrix in the pack".
     if ratios and not _kv:
-        _kv = [i for i, v in enumerate(ratios) if v > 0]
-        print(f"pack: 自动推导 kv_source_layer_ids = {len(_kv)} 层（模型未声明）", file=sys.stderr)
+        _kv = _layers_with(names, r"attn_compressor_kv\.weight")
+        how = "blk.N.attn_compressor_kv.weight"
+        if not _kv:
+            _kv = [i for i, v in enumerate(ratios) if v > 0]
+            how = "every compressed layer (no attn_compressor_kv tensor in the GGUF)"
+        print("pack: kv_source_layer_ids 未声明，按 %s 推导 = %s" % (how, ",".join(map(str, _kv))), file=sys.stderr)
     if ratios and not _ix:
-        _ix = list(_kv)
-        print(f"pack: 自动推导 index_source_layer_ids = {len(_ix)} 层", file=sys.stderr)
+        _ix = _layers_with(names, r"indexer\.attn_q_b\.weight") or list(_kv)
+        print("pack: index_source_layer_ids 未声明，按 blk.N.indexer.attn_q_b.weight 推导 = %s"
+              % ",".join(map(str, _ix)), file=sys.stderr)
 
     out = {
         "vocab_size": vocab,
@@ -958,7 +979,8 @@ def main() -> int:
     if mm_geo and not vision:
         vision = mm_geo
     vocab = next(t[5][0] for t in tensors if t[0] == "embed.weight")
-    geo = geometry(kv, vocab)
+    gg_names = {t[0] for g in gs_all for t in g.tensors}
+    geo = geometry(kv, vocab, gg_names)
 
     out.mkdir(parents=True, exist_ok=True)
     with (out / "ds4.txt").open("w") as f:
