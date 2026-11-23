@@ -156,6 +156,7 @@ ALIASES = {
     # the same quantity under another key: llama.cpp's / unsloth's spelling -> the alternative (the IST-DAS sets write
     # the engine's own names into the GGUF and keep deepseek41.engram_* instead of the dotted Engram keys)
     "attention.kv_source_layers": ("kv_source_layer_ids",),
+    "__auto__": ("__auto__",),
     "attention.indexer.source_layers": ("index_source_layer_ids",),
     "attention.indexer.candidate_source_layer": ("attention.candidate_source_layer_id",),
     "attention.indexer.candidate_top_k_blocks": ("attention.candidate_topk_blocks",),
@@ -184,6 +185,17 @@ def geometry(kv: dict, vocab: int) -> dict:
         return d if v is None else v
     nl = g("block_count")
     ratios = list(g("attention.compress_ratios", []))
+    # ── 自动适配：模型未声明 kv/index source 时，按「每个压缩层自持 KV」推导，
+    #    满足 ds4_model.dp.cpp 里 "ratio > 0 必须有同 ratio 的前置 kv source" 校验。
+    _kv = list(g("attention.kv_source_layers", []))
+    _ix = list(g("attention.indexer.source_layers", []))
+    if ratios and not _kv:
+        _kv = [i for i, v in enumerate(ratios) if v > 0]
+        print(f"pack: 自动推导 kv_source_layer_ids = {len(_kv)} 层（模型未声明）", file=sys.stderr)
+    if ratios and not _ix:
+        _ix = list(_kv)
+        print(f"pack: 自动推导 index_source_layer_ids = {len(_ix)} 层", file=sys.stderr)
+
     out = {
         "vocab_size": vocab,
         "hidden_size": g("embedding_length"),
@@ -218,8 +230,8 @@ def geometry(kv: dict, vocab: int) -> dict:
         "rope_theta": g("rope.freq_base"),
         "compress_rope_theta": g("attention.compress_rope_freq_base"),
         "compress_ratios": ratios,
-        "kv_source_layer_ids": list(g("attention.kv_source_layers", [])),
-        "index_source_layer_ids": list(g("attention.indexer.source_layers", [])),
+        "kv_source_layer_ids": _kv,
+        "index_source_layer_ids": _ix,
         "engram_layer_ids": list(g("engram.layers", [])),
         "max_position_embeddings": g("context_length"),
         "dspark_block_size": g("dspark.block_size", 0),
