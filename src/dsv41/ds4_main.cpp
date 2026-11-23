@@ -1498,8 +1498,13 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
 #if defined(STRATA_METAL)
 #include "sampler_stat.inc"
 #endif
+// The SYCL build's allocation probe (ds4_model.dp.cpp: DS4_DALLOC_PROBE=1).  Weak: the other backends define none, and
+// a run without the variable never calls it.
+extern "C" int ds4_alloc_probe(void) __attribute__((weak));
+
 int main(int argc, char** argv) {
     strata::ds4::os::fine_timer();
+    if (std::getenv("DS4_DALLOC_PROBE") != nullptr && ds4_alloc_probe != nullptr) return ds4_alloc_probe();
 #if defined(STRATA_METAL)
     if (argc > 1 && std::string(argv[1]) == "--sampler-test") return sampler_stat::run(argc - 1, argv + 1);   // (the sampler's statistics harness)
 #endif
