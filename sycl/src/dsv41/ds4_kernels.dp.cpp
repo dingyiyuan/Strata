@@ -2890,11 +2890,28 @@ __dpct_inline__ float iq4nl_value(const uint8_t *b, int e) {
                .convert<float, sycl::rounding_mode::automatic>()[0] *
            (float)kIq4nl[v];
 }
+// ggml's Q8_0: a block of 32 values is 34 bytes, an fp16 d then 32 int8; value e is d * q[e] (dequantize_row_q8_0).
+// llama.cpp's per_layer_token_embd (DeepSeek-V4.1's PLE n-gram table, unsloth's shard 0000N) is this type, so the
+// Engram reader's fmt 4 is a row of hd / 32 of these blocks, its scale inside each one.
+__dpct_inline__ float q8_0_value(const uint8_t *b, int e) {
+    return sycl::vec<sycl::half, 1>(
+               sycl::bit_cast<sycl::half, unsigned short>(*(const uint16_t *)b))
+               .convert<float, sycl::rounding_mode::automatic>()[0] *
+           (float) ((const int8_t *) b)[2 + e];
+}
 
 void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, int hd,
                                       float* __restrict__ out, int fmt) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int r = item_ct1.get_group(2);
+    if (fmt == 4) {   // (ggml Q8_0 blocks at the row's start: 34 bytes a 32 values, so the row is wider than hd)
+        const int st = hd / 32 * 34;
+#pragma unroll
+        for (int e = item_ct1.get_local_id(2); e < hd;
+             e += item_ct1.get_local_range(2))
+            out[(size_t) r * hd + e] = q8_0_value(rows + (size_t) r * st + (size_t) (e / 32) * 34, e % 32);
+        return;
+    }
     if (fmt == 1) {   // (ggml Q6_K superblocks at the row's start)
 #pragma unroll
         for (int e = item_ct1.get_local_id(2); e < hd;
@@ -4037,8 +4054,17 @@ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_t per, int 
                                           float* __restrict__ out, int fmt) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int r = item_ct1.get_group(2), t = r / cols, c = r - t * cols;
-    const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
+    // a Q8_0 column is 34 bytes a 32 values (its scale inside), any other fmt's is hd codes + hd/32 scale bytes
+    const int st = fmt == 4 ? hd / 32 * 34 : hd;
+    const uint8_t* rows = src + (size_t) t * per + (size_t) c * st;
     const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    if (fmt == 4) {   // (ggml Q8_0 blocks at the row's start)
+#pragma unroll
+        for (int e = item_ct1.get_local_id(2); e < hd;
+             e += item_ct1.get_local_range(2))
+            out[(size_t) r * hd + e] = q8_0_value(rows + (size_t) (e / 32) * 34, e % 32);
+        return;
+    }
     if (fmt == 1) {   // (ggml Q6_K superblocks at the row's start)
 #pragma unroll
         for (int e = item_ct1.get_local_id(2); e < hd;

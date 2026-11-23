@@ -117,6 +117,8 @@ struct EgBatch {
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
     bool live = false;                                                  // submitted and not yet finished
+    uint8_t fmt = 0;                                                    // the row format (eg_fmt): 4 = Q8_0, whose row
+                                                                       // is wider than hd and carries its own scales
     void clear() {
         reads.clear();
         dups.clear();

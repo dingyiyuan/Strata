@@ -379,6 +379,13 @@ float f16_to_f32(uint16_t h) {
 }
 
 // ------------------------------------------------------------------ the pack
+// The bytes one hash column of an Engram row takes, by the table's format: the packed types (Q6_K, IQ4_NL) keep their
+// blocks inside hd bytes, MXFP8 (fmt 0) and the FP8 + separate-scale packs (fmt 3) put hd/32 scale bytes after the
+// codes, and Q8_0 (fmt 4) is 34 bytes a 32 values - its scale inside the row, which makes the row wider than hd.
+inline size_t eg_col_bytes(int fmt, int hd) {
+    return fmt == 4 ? (size_t) (hd / 32 * 34) : (size_t) hd + hd / 32;
+}
+
 struct Tensor {
     std::string dtype;
     int file = -1;
@@ -393,6 +400,11 @@ struct Pack {
     std::vector<os::fd_t> fds;
     std::unordered_map<std::string, Tensor> t;
     int eg_vocab = 0, eg_layers = 0, eg_ngram = 0, eg_heads = 0, eg_hd = 0, eg_pad = 0;
+    // the bytes one hash column of an Engram row takes in the engine's row buffers: the codes (hd) and their scales
+    // (hd / 32), or - a table whose blocks carry their own scale - the type's packed row.  Set from the table tensors'
+    // types once the pack is read (a Q8_0 table, unsloth's per_layer_token_embd split per layer, needs 34 bytes a 32
+    // values and is wider than hd); the buffers are sized by the widest layer.
+    size_t eg_colb = 0;
     std::vector<int32_t> eg_map;
     std::vector<int64_t> eg_mult, eg_primes, eg_off;
     // format gguf (tools/ds4/pack_gguf.py): the files are a GGUF's shards, every one mapped at load (map()) - the
@@ -519,6 +531,12 @@ struct Pack {
             err = d + "/engram.bin: unreadable";
             return false;
         }
+        // the row slot a hash column needs (the buffers' stride): hd codes + hd/32 scales, or a table that packs its own
+        // blocks - Q8_0, 34 bytes a 32 values - whose row is wider than hd
+        eg_colb = (size_t) eg_hd + eg_hd / 32;
+        for (const auto& kt : t)
+            if (kt.first.find(".engram.embed.weight") != std::string::npos && kt.second.dtype == "Q8_0")
+                eg_colb = std::max(eg_colb, (size_t) (eg_hd / 32 * 34));
         return true;
     }
 
@@ -832,7 +850,9 @@ struct Layer {
     float *q_norm = nullptr, *kv_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr, *c_norm = nullptr,
           *ik_norm = nullptr, *sink = nullptr, *hca_fn = nullptr, *hca_scale = nullptr, *hca_base = nullptr,
           *hcf_fn = nullptr, *hcf_scale = nullptr, *hcf_base = nullptr, *gate_bias = nullptr, *eg_w = nullptr,
-          *gate_bias_vl = nullptr;   // (the image tokens' routing bias, with the vision tower)
+          *gate_bias_vl = nullptr,   // (the image tokens' routing bias, with the vision tower)
+          *gate_bias_cr = nullptr;   // (STRATA_DS4_CACHE_ROUTE: gate_bias plus the held experts' bonus; null: off)
+    std::vector<float> gate_bias_h;  // (STRATA_DS4_CACHE_ROUTE: gate_bias's values, read once)
     uint16_t* i_wproj = nullptr;
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
@@ -1273,6 +1293,41 @@ struct Model::Impl {
     const float c_margin = env_f("DS4_CACHE_MARGIN", 1.25f), c_bonus = env_f("DS4_CACHE_BONUS", 1.0f),
                 c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
     const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
+    // [promote] DS4_PROMOTE_LO=<first>-<last>[,<margin>[,<bonus>[,<enter>]]]: the swap gate of a layer range, for the
+    // layers whose routed picks are spread evenly (measured: L0-L19 of this pack keep 82-85% of their picks as a run of
+    // one token, so a memory-tier expert there rarely builds the heat the default gate waits for).  In that range a
+    // candidate needs only <margin> x the coldest held expert + <bonus> to go in, and its heat must pass <enter> to be
+    // a candidate at all (defaults 1.0, 0.0, 1.0: one hit is enough).  Outside the range a layer keeps
+    // DS4_CACHE_MARGIN / _BONUS and the 2.0 enter gate, byte for byte.  Unset: every layer as before.
+    int p_lo = 0, p_hi = 0;
+    float p_margin = c_margin, p_bonus = c_bonus, p_enter = 2.0f;
+    bool p_has(int li) {   // (lazy: the first call reads DS4_PROMOTE_LO, then the cached result)
+        static const bool once = (promote_init(), true);
+        (void) once;
+        return p_hi > p_lo && li >= p_lo && li < p_hi;
+    }
+    void promote_init() {
+        const char* v = std::getenv("DS4_PROMOTE_LO");
+        if (v == nullptr) return;
+        p_lo = std::max(0, std::atoi(v));
+        const char* c = std::strchr(v, '-');
+        p_hi = c != nullptr ? std::max(p_lo + 1, std::atoi(c + 1)) : p_lo + 1;
+        if (c != nullptr) {
+            const char* q = std::strchr(c + 1, ',');
+            if (q != nullptr) {
+                p_margin = std::max(0.0f, (float) std::atof(q + 1));
+                const char* r = std::strchr(q + 1, ',');
+                if (r != nullptr) {
+                    p_bonus = std::max(0.0f, (float) std::atof(r + 1));
+                    const char* t = std::strchr(r + 1, ',');
+                    if (t != nullptr) p_enter = std::max(0.0f, (float) std::atof(t + 1));
+                }
+            }
+        }
+        std::fprintf(stderr, "ds4: promote range [%d, %d) margin=%.2f bonus=%.2f enter=%.1f"
+                             " (other layers keep %.2f/%.2f/2.0)\n",
+                     p_lo, p_hi, p_margin, p_bonus, p_enter, c_margin, c_bonus);
+    }
     // the RAM tier (a GGUF's in-place experts, as GLM's: the hottest in VRAM, the next hottest here, the coldest in the
     // files): RAM slots of one expert blob each, filled at load with the hottest experts VRAM does not hold, so the
     // CPU lane reads them from RAM; between windows (cache_tick) a hotter expert from the files takes the place of the
@@ -1307,6 +1362,134 @@ struct Model::Impl {
         const char* v = std::getenv("STRATA_DS4_DISK_SKIP_FROM");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
+    // [drop] STRATA_DS4_DROP_W=<w>[,<lo>-<hi>]: drop a routed expert whose weight is below <w> * the token's route
+    // weight sum AND whose expert is NOT resident in VRAM (l.slot[e] < 0, i.e. one the CPU lane would otherwise
+    // compute).  This is the decode-latency counterpart of disk_skip_w (which only fires for experts whose pages are
+    // not in RAM at all): here the point is to save the lane's per-entry work for an expert that carries little
+    // weight.  The dropped expert's weight is lost, not renormalised (the same as disk_skip_w).  The optional
+    // <lo>-<hi> restricts the drop to layers in [lo, hi) so a run can keep the layers that matter (L0 and the
+    // YOCO/engram layers are all in the first 20; the tails of semantic layers tend to route more sharply).
+    // Unset or 0: off, every route as before.
+    //
+    // [drop-file] STRATA_DS4_DROP_FILE=<path>: the same setting, read from a file at RUN time, so a run switches the
+    // drop without a restart.  Unset or empty: the values above from STRATA_DS4_DROP_W, read once at load time (the
+    // start-up behaviour, unchanged).  Set: the file's first line (same syntax: "<w>" or "<w>,<lo>-<hi>"; spaces,
+    // tabs, CR and a trailing newline are ignored) replaces them; a missing, unreadable or malformed file means off
+    // (w = 0), and the last good reading is dropped so a half-written file never keeps an old rate alive.  The file is
+    // re-read when the CPU lane enters a layer (serve_lane), throttled to one open every kDropFileMs: at most ~40
+    // opens a token, ~1000 a second at 25 tokens/s, which is cheap, but the check itself is a clock read a layer.  The
+    // file is only re-read on the lane's thread (the only reader of these members), so the last reading is its own
+    // variables: no lock, no atomic (the load-time values are const and read by anyone).
+    const float drop_w = [] {
+        const char* v = std::getenv("STRATA_DS4_DROP_W");
+        return v != nullptr ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
+    }();
+    const int drop_lo = [] {
+        const char* v = std::getenv("STRATA_DS4_DROP_W");
+        if (v == nullptr) return 0;
+        const char* c = std::strchr(v, ',');
+        return c != nullptr ? std::max(0, std::atoi(c + 1)) : 0;
+    }();
+    const int drop_hi = [] {
+        const char* v = std::getenv("STRATA_DS4_DROP_W");
+        if (v == nullptr) return 1 << 30;
+        const char* c = std::strchr(v, ',');
+        if (c == nullptr) return 1 << 30;
+        const char* d = std::strchr(c + 1, '-');
+        return d != nullptr ? std::max(0, std::atoi(d + 1)) : (1 << 30);
+    }();
+    const std::string drop_file = [] {   // (DROP_FILE; empty: the load-time values above stand)
+        const char* v = std::getenv("STRATA_DS4_DROP_FILE");
+        return std::string(v != nullptr ? v : "");
+    }();
+    static constexpr int kDropFileMs = 100;   // (DROP_FILE) the file is opened at most this often
+    float drop_fw = drop_w;                   // (DROP_FILE) the file mode's live setting (serve_lane's thread only)
+    int drop_flo = drop_lo, drop_fhi = drop_hi;
+    std::chrono::steady_clock::time_point drop_file_at{};   // when it was last read ({}: never)
+    // "<w>" or "<w>,<lo>-<hi>" -> w, lo, hi (the DROP_W / DROP_FILE syntax: one parser for both).  false: not a
+    // valid setting (an empty string, no <w>, zero or a negative one, "1.0," with no layer range, "a-" with no <hi>,
+    // lo >= hi): the caller then turns the drop off.  "<w>" alone is every layer; "<w>,<lo>" is from <lo> on.
+    static bool parse_drop_spec(const char* s, float& w, int& lo, int& hi) {
+        if (s == nullptr) return false;
+        w = 0.0f;
+        lo = 0;
+        hi = 0;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        if (*s == 0) return false;
+        char* end = nullptr;
+        const double f = std::strtod(s, &end);
+        if (end == s || !(f > 0.0) || f > 1.0e9) return false;   // (no <w>, or not a positive number)
+        w = (float) f;
+        s = end;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        if (*s == 0) return true;   // "<w>": every layer
+        if (*s != ',') return false;
+        ++s;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s < '0' || *s > '9') return false;
+        char* e2 = nullptr;
+        const long l0 = std::strtol(s, &e2, 10);
+        s = e2;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (l0 < 0 || l0 > INT_MAX) return false;
+        lo = (int) l0;
+        hi = 1 << 30;   // "<w>,<lo>": from <lo> on, as STRATA_DS4_DROP_W reads it
+        if (*s == 0) return true;
+        if (*s != '-') return false;
+        ++s;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s >= '0' && *s <= '9') {
+            char* e3 = nullptr;
+            const long h0 = std::strtol(s, &e3, 10);
+            s = e3;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+            if (h0 < 0 || h0 > INT_MAX || *s != 0) return false;
+            hi = (int) h0;
+        } else if (*s != 0) {
+            return false;
+        }
+        return lo < hi;
+    }
+    // (DROP_FILE) this layer's drop setting: the file's reading (throttled below) in file mode, the load-time values
+    // otherwise.  Call it once a layer, not an expert or a token: it is the only path to the file, so the throttle
+    // below is the only one that matters.  A layer's reading is used by that layer alone (no state crosses a layer),
+    // and the lane's thread is the only caller, so the members need no lock or atomic - unless a second thread (a
+    // worker on the prompt path) called it: then only its own t_last may lag, never a member (t_last must be the
+    // caller's clock, not a shared one).
+    void drop_live(float& w, int& lo, int& hi, std::chrono::steady_clock::time_point t_last) {
+        if (drop_file.empty()) {   // (unset: what STRATA_DS4_DROP_W said at load time, byte for byte the old behaviour)
+            w = drop_w;
+            lo = drop_lo;
+            hi = drop_hi;
+            return;
+        }
+        drop_file_tick(t_last);
+        w = drop_fw;
+        lo = drop_flo;
+        hi = drop_fhi;
+    }
+    // (DROP_FILE) the file's setting now (throttled: one open every kDropFileMs, the last reading in between).  A
+    // failed read is the drop off, as a missing file.  serve_lane's thread only (t_last: the lane's own call).
+    void drop_file_tick(std::chrono::steady_clock::time_point t_last) {
+        const auto now = std::chrono::steady_clock::now();
+        if (drop_file_at != std::chrono::steady_clock::time_point() &&
+            now - drop_file_at < std::chrono::milliseconds(kDropFileMs))
+            return;
+        drop_file_at = now > t_last ? now : t_last;   // (a timestamp that does not go backwards under the lane's clock)
+        float w = 0.0f;
+        int lo = 0, hi = 0;
+        std::ifstream f(drop_file);
+        std::string ln;
+        if (f && std::getline(f, ln) && parse_drop_spec(ln.c_str(), w, lo, hi)) {
+            drop_fw = w;
+            drop_flo = lo;
+            drop_fhi = hi;
+        } else if (drop_fw != 0.0f) {
+            drop_fw = 0.0f;   // (removed, unreadable or malformed: off)
+            drop_flo = 0;
+            drop_fhi = 1 << 30;
+        }
+    }
     // the RAM store (--ssd-cache): the CPU lane's experts in slots a policy owns, read unbuffered (null: off)
     std::unique_ptr<ExpertStore> store;
     uint8_t* zc_stage_buf = nullptr;   // device: k staging slots for the store's experts of a decode token
@@ -1320,6 +1503,59 @@ struct Model::Impl {
             return true;
         }
         return !file_experts || os::in_ram(file_part(l, e), l.blob);
+    }
+    // STRATA_DS4_CACHE_ROUTE=<ram>[,<vram>] (experimental opt-in, CHANGES THE ANSWERS; unset or 0: off, every route as
+    // before): the router picks with a bonus for the experts already held - <vram> (default <ram>) for one in VRAM,
+    // <ram> for one in the RAM store or tier - added to the selection bias only.  A near tie then goes to an expert that
+    // costs no SSD read (and, in VRAM, no CPU lane).  The biased rows are rebuilt from where the experts sit at each
+    // prompt and every 16 steps (a hint: one a step late costs a read, not an error).  Layers of one GPU (nm == 1) only.
+    struct CacheRoute {
+        float ram = 0.0f, vram = 0.0f;
+        long long calls = 0;
+        std::vector<float> row;
+    };
+    CacheRoute cache_rt = [] {
+        CacheRoute c;
+        if (const char* v = std::getenv("STRATA_DS4_CACHE_ROUTE")) {
+            c.ram = std::max(0.0f, (float) std::atof(v));
+            const char* comma = std::strchr(v, ',');
+            c.vram = comma != nullptr ? std::max(0.0f, (float) std::atof(comma + 1)) : c.ram;
+        }
+        return c;
+    }();
+    const float* route_bias(const Layer& l) const { return l.gate_bias_cr != nullptr ? l.gate_bias_cr : l.gate_bias; }
+    // (called where nothing routes on the GPU: a forward's start; the copies are synchronous)
+    bool cache_route_refresh(bool prompt, std::string& err) {
+        if (cache_rt.ram <= 0.0f && cache_rt.vram <= 0.0f) return true;
+        if (!prompt && cache_rt.calls++ % 16 != 0) return true;
+        for (Layer& l : L) {
+            if (l.mtp || l.nm != 1 || l.gate_bias == nullptr || l.slot.size() < (size_t) l.n_exp) continue;
+            const size_t n = (size_t) l.n_exp;
+            Dev& dv = devs[(size_t) l.dev];
+            dpct::select_device(dv.id);
+            if (l.gate_bias_cr == nullptr) {
+                l.gate_bias_h.resize(n);
+                (void)DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(l.gate_bias_h.data(), l.gate_bias, n * 4));
+                (void)DPCT_CHECK_ERROR(dpct::get_in_order_queue().wait());
+                if (!dalloc(dv, l.gate_bias_cr, n, err)) return false;
+                (void)DPCT_CHECK_ERROR(dv.st->memset(l.gate_bias_cr, 0, align256(n * 4)));
+            }
+            cache_rt.row.resize(n);
+            for (size_t e = 0; e < n; ++e) {
+                const bool vram = l.slot[e] >= 0;
+                const bool ram = !vram && ((!l.ram.empty() && l.ram[e] >= 0) || (store && store->holds(l.il, (int) e)));
+                cache_rt.row[e] = l.gate_bias_h[e] + (vram ? cache_rt.vram : ram ? cache_rt.ram : 0.0f);
+            }
+            (void)DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(l.gate_bias_cr, cache_rt.row.data(), n * 4));
+            (void)DPCT_CHECK_ERROR(dpct::get_in_order_queue().wait());
+        }
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "ds4: cache-aware routing (STRATA_DS4_CACHE_ROUTE, CHANGES THE ANSWERS): a held expert's "
+                                 "selection bonus %.3g in RAM, %.3g in VRAM\n", cache_rt.ram, cache_rt.vram);
+        }
+        return true;
     }
     // a GGUF's CPU-lane experts copied into RAM (copy_experts, after VRAM took its share: --mmap-experts off - auto reads
     // them in place; DS4_COPY_GB=<n>: the hottest n GB, the rest in place - static, no moves between
@@ -2547,6 +2783,18 @@ struct Model::Impl {
     bool load(const Options& opt, std::string& err) {
         o = opt;
         const double t0 = now_ms();
+        // [drop] which mode the expert drop runs in: one line at start-up, so a run says whether a file drives it
+        if (drop_file.empty()) {
+            if (drop_w > 0.0f)
+                std::fprintf(stderr, "ds4: expert drop: env mode, STRATA_DS4_DROP_W=%.4f layers [%d, %d) (fixed at start-up)\n",
+                             (double) drop_w, drop_lo, drop_hi);
+        } else {
+            std::fprintf(stderr, "ds4: expert drop: file mode, STRATA_DS4_DROP_FILE=%s (re-read every %d ms or more, "
+                                 "\"%s\" or \"<w>,<lo>-<hi>\"; STRATA_DS4_DROP_W=%g is the start-up value only)\n",
+                         drop_file.c_str(), kDropFileMs,
+                         drop_w > 0.0f ? "STRATA_DS4_DROP_W" : "(no drop)", (double) drop_w);
+        }
+        std::fflush(stderr);
         if (!pk.load(o.pack, err)) return false;
         g.from(pk);
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
@@ -3079,7 +3327,7 @@ struct Model::Impl {
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
             if (!g.eg_layers.empty()) {
                 const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
-                ok = dalloc(d, d.eg_rows, W * cols * (pk.eg_hd + pk.eg_hd / 32), err) &&
+                ok = dalloc(d, d.eg_rows, W * cols * pk.eg_colb, err) &&
                      dalloc(d, d.eg_x, W * cols * pk.eg_hd, err) && dalloc(d, d.eg_kv, W * (g.hc + 1) * D, err);
                 if (!ok) return false;
             }
@@ -3282,12 +3530,12 @@ struct Model::Impl {
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
             !halloc(h_part, (size_t) kWin * g.dim, err) || !halloc(h_idx, (size_t) kWin * kPicks, err) || !halloc(h_idx_a, (size_t) 2 * kPicks, err) ||
             !halloc(h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
-            !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
+            !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * pk.eg_colb + 64, err))
             return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
             // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
-            const size_t row = (size_t) pk.eg_hd + pk.eg_hd / 32;
+            const size_t row = pk.eg_colb;
 #if defined(_WIN32)
             // (Windows: each thread's ReadFile is synchronous, so the threads are the queue depth - Project Maya: a 28K-token
             //  prompt in one chunk, 10 threads 17.1 s, 64 13.4 s on a 20-core PC.  Here (6 cores, shipped profile) 64 readers
@@ -3349,12 +3597,14 @@ struct Model::Impl {
                     fmt = 1;
                 } else if (tw->dtype == "IQ4_NL") {
                     fmt = 2;
+                } else if (tw->dtype == "Q8_0") {
+                    fmt = 4;   // (llama.cpp's per_layer_token_embd: 34 bytes a 32 values, the block's fp16 scale inside)
                 } else if (pk.get("layers." + id + ".engram.embed.scale") != nullptr) {
                     fmt = 3;   // (an old pack: FP8 codes in one tensor, their E8M0 scales in another)
                 } else {
                     std::fprintf(stderr,
                                  "ds4: Engram layer %s: engram.embed.weight type %s is not one the Engram reader handles "
-                                 "(MXFP8, Q6_K, IQ4_NL)\n",
+                                 "(MXFP8, Q6_K, IQ4_NL, Q8_0)\n",
                                  id.c_str(), tw->dtype.c_str());
                     std::exit(2);
                 }
@@ -3366,6 +3616,19 @@ struct Model::Impl {
                 if (fmt == 2 && pk.eg_hd % 32 != 0) {
                     err = "Engram layer " + id + ": IQ4_NL rows of " + std::to_string(pk.eg_hd) +
                           " values (not whole blocks of 32)";
+                    return false;
+                }
+                if (fmt == 4 && pk.eg_hd % 32 != 0) {
+                    err = "Engram layer " + id + ": Q8_0 rows of " + std::to_string(pk.eg_hd) +
+                          " values (not whole blocks of 32)";
+                    return false;
+                }
+                // h_eg lays the layers' rows one after the other at ONE slot width (pk.eg_colb, the widest) and the
+                // reader/dequant stride a column by it, so a pack whose layers differ in width would read the second
+                // layer at the first one's geometry: refuse it here instead of decoding garbage.
+                if (eg_col_bytes(fmt, pk.eg_hd) != pk.eg_colb) {
+                    err = "Engram layer " + id + ": a " + tw->dtype + " table beside a " +
+                          std::to_string(pk.eg_colb) + "-byte column (one pack must use one table type)";
                     return false;
                 }
                 eg_fmt.push_back((uint8_t) fmt);
@@ -3942,7 +4205,7 @@ struct Model::Impl {
             if (!ok) return false;
             if (has_first && !dalloc(d, c.emb, C * D, err)) return false;
             if (has_eg) {
-                const size_t ES = 256, per = (size_t) cols * (ehd + ehd / 32);
+                const size_t ES = 256, per = (size_t) cols * pk.eg_colb;
                 if (!dalloc(d, c.eg_x, ES * cols * ehd, err) || !dalloc(d, c.eg_x16, ES * cols * ehd, err) ||
                     !dalloc(d, c.eg_kv, ES * (H + 1) * D, err) || !dalloc(d, c.eg_rows, C * per, err))
                     return false;
@@ -3982,7 +4245,7 @@ struct Model::Impl {
             for (int sl = 0; sl < 2; ++sl) {
                 if (d.mi == 0 && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
-                if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (ehd + ehd / 32), err)) return false;
+                if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * pk.eg_colb, err)) return false;
                 CK(DPCT_CHECK_ERROR(c.emb_ev[sl] = new sycl::event()));
                 CK(DPCT_CHECK_ERROR(c.eg_ev[sl] = new sycl::event()));
             }
@@ -5472,7 +5735,12 @@ struct Model::Impl {
                 */
                 CK(DPCT_CHECK_ERROR(
                     dpct::get_current_device().get_memory_info(fr, tot)));
+                std::fprintf(stderr, "ds4: [budget] dev %d get_memory_info: free=%.2f GiB total=%.2f GiB\n",
+                             (int) devs[(size_t) m].id, fr / 1073741824.0, tot / 1073741824.0);
                 fr = uma_free(devs[(size_t) m].id, fr);
+                std::fprintf(stderr, "ds4: [budget] after uma_free: fr=%.2f GiB, reserve=%lld MiB, vram_experts=%.3f -> budget=%.2f GiB\n",
+                             fr / 1073741824.0, (long long) o.reserve_mib, (double) o.vram_experts,
+                             (fr - ((size_t) o.reserve_mib << 20)) * (double) o.vram_experts / 1073741824.0);
                 // (an integrated GPU, Windows: its memory is the system's.  What it allocates after the experts - the long
                 // prompt's buffers, the GEMM workspaces - spills into RAM when the experts took every byte of the GPU's
                 // address space, and on a 32K prompt that ran the machine out of RAM.  So the experts leave room for them,
@@ -7609,14 +7877,16 @@ struct Model::Impl {
     // copies the repeats and keeps the new rows in the cache.  The rows are the file's bytes either way.
     void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b) {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
-        const size_t per = (size_t) cols * (hd + hd / 32);
+        const size_t per = (size_t) cols * pk.eg_colb;
         b.clear();
         b.reads.reserve((size_t) T * cols);
         const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
         const Tensor* tw = pk.get(P + "weight");
         const Tensor* ts = pk.get(P + "scale");
         const int fmt = eg_fmt[(size_t) li];
+        b.fmt = (uint8_t) fmt;
         const bool mx8 = fmt == 0;   // (a GGUF: the scales between the codes, one per 32)
+        const bool q8 = fmt == 4;    // (a Q8_0 table: 34 bytes a 32 values, its scale inside, no scale region)
         const bool q6k = fmt == 1;   // (a GGUF: one Q6_K superblock a 256 values, its scales inside)
         const bool iq4 = fmt == 2;   // (a GGUF: 18-byte blocks a 32 values, d and 16 nibble bytes, no scales)
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
@@ -7648,8 +7918,8 @@ struct Model::Impl {
                         uint8_t* sd = scales + (size_t) c * (hd / 32);
                         const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
                         if (const uint8_t* hit = eg_cache.find(key)) {
-                            std::memcpy(rd, hit, (size_t) hd);
-                            std::memcpy(sd, hit + hd, (size_t) hd / 32);
+                            std::memcpy(rd, hit, q8 ? per / (size_t) cols : (size_t) hd);
+                            if (!q8) std::memcpy(sd, hit + hd, (size_t) hd / 32);
                             ++hits;
                             continue;
                         }
@@ -7670,6 +7940,9 @@ struct Model::Impl {
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else if (q6k || iq4) {   // (into the row's code bytes; its scale bytes unused)
                             r.n = (uint32_t) (q6k ? hd / 256 * 210 : hd / 32 * 18);
+                            r.off = tw->off + (uint64_t) id * r.n;
+                        } else if (q8) {   // (the whole packed row: its scales are inside it)
+                            r.n = (uint32_t) (hd / 32 * 34);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else {
                             r.n = (uint32_t) hd;
@@ -7700,10 +7973,11 @@ struct Model::Impl {
         int want = 0;
         if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
             const int hd = pk.eg_hd;
+            const bool q8 = b.fmt == 4;   // (a Q8_0 row is pk.eg_colb bytes wide and has no scale region)
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
-                std::memcpy(d.second.first, r.dst, (size_t) hd);
-                std::memcpy(d.second.second, r.scales, (size_t) hd / 32);
+                std::memcpy(d.second.first, r.dst, q8 ? pk.eg_colb : (size_t) hd);
+                if (!q8) std::memcpy(d.second.second, r.scales, (size_t) hd / 32);
             }
             if (ds4_dbg("DS4_DBG_EG") && pk.eg_hd >= 32) {   // DBG: a row whose IQ4_NL block scale is not finite
                 for (size_t i = 0; i < b.reads.size(); ++i) {
@@ -7726,13 +8000,13 @@ struct Model::Impl {
                         std::fprintf(stderr, "ds4: WARNING: an Engram row could not be read (file %d, offset %llu, %u bytes): it counts as zeros\n", r.file,
                                      (unsigned long long) r.off, r.n);
 #endif
-                        std::memset(r.dst, 0, (size_t) hd);
-                        std::memset(r.scales, 0, (size_t) hd / 32);
+                        std::memset(r.dst, 0, q8 ? pk.eg_colb : (size_t) hd);
+                        if (!q8) std::memset(r.scales, 0, (size_t) hd / 32);
                         continue;
                     }
                     if (uint8_t* c = eg_cache.put(r.key)) {
-                        std::memcpy(c, r.dst, (size_t) hd);
-                        std::memcpy(c + hd, r.scales, (size_t) hd / 32);
+                        std::memcpy(c, r.dst, q8 ? pk.eg_colb : (size_t) hd);
+                        if (!q8) std::memcpy(c + hd, r.scales, (size_t) hd / 32);
                     }
                 }
             }
@@ -8658,7 +8932,9 @@ struct Model::Impl {
                 if (l.mtp || l.spare_vram < 0 || l.swap_pending) continue;
                 l.cpu_hits.clear();
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) l.cpu_hits.push_back(e);
+                    if (l.slot[(size_t) e] < 0 &&
+                        l.heat[(size_t) e] >= (p_has(l.il) ? p_enter : 2.0f))
+                        l.cpu_hits.push_back(e);
             }
             cache_tick_swaps(0);
             if (sw_inflight == 0) break;   // (nothing queued: every layer's best CPU-lane expert is not hotter than its coldest VRAM one)
@@ -8848,7 +9124,9 @@ struct Model::Impl {
                 int cold = -1;
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] >= 0 && (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold])) cold = e;
-                if (cold >= 0 && l.heat[(size_t) best] > l.heat[(size_t) cold] * c_margin + c_bonus) {
+                if (cold >= 0 && l.heat[(size_t) best] >
+                        l.heat[(size_t) cold] * (p_has(l.il) ? p_margin : c_margin) +
+                            (p_has(l.il) ? p_bonus : c_bonus)) {
                     l.swap_pending = true;
                     ++sw_inflight;
                     vin = best;
@@ -9029,7 +9307,7 @@ struct Model::Impl {
     // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
     void serve_lane() {
         unsigned next = 1;
-        auto last = std::chrono::steady_clock::now();
+        auto last = std::chrono::steady_clock::now();   // ([drop-file] also the floor of drop_file_at: a tick never predates it)
         std::vector<Ent> ents;
         // [head-split] DS4_HEAD_SPLIT: the lane's own ledger - how long one request takes it (seen -> answer published)
         // and how long it waits between requests (the gap the device's pacing shows).  Off: not a clock read.
@@ -9115,9 +9393,19 @@ struct Model::Impl {
                     }
                 }
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                // [drop, drop-file] this layer's rate, once: the file's reading (throttled) in file mode, the load-time
+                // one otherwise.  Read here, a layer, not per expert or per token.
+                float dw = 0.0f;
+                int dlo = 0, dhi = 0;
+                drop_live(dw, dlo, dhi, last);
+                // (the layer's gate, once: the sum below and the criterion must agree on it, or the sum is skipped and
+                // the criterion compares against 0 - both read this bool and nothing else)
+                const bool ddrp = dw > 0.0f && li >= dlo && li < dhi && li < g.nl;
                 for (int t = 0; t < T; ++t) {
-                    float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
-                    if (dsk)
+                    float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights; DROP_W: the drop's denominator too)
+                    // (the drop needs the sum as well as disk_skip: before, it was only summed under dsk, so a
+                    // DROP_W with no DISK_SKIP_W compared against 0 and could never fire - keep both fed)
+                    if (dsk || ddrp)
                         for (int i = 0; i < l.k_exp; ++i)
                             if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) wsum += r.w[t][i];
                     for (int i = 0; i < l.k_exp; ++i) {
@@ -9139,6 +9427,14 @@ struct Model::Impl {
                                 continue;
                             }
                             if (dsk && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
+                                ++st.skipped;
+                                continue;
+                            }
+                            // [drop] a low-weight expert that the CPU lane would have to compute: leaving it out
+                            // saves the lane's work for it, at the cost of its (small) share of the sum.  Gated per
+                            // layer so the layers that matter can be kept (dw, dlo, dhi: this layer's reading, so in
+                            // file mode the file decides a layer as it runs - see STRATA_DS4_DROP_FILE).
+                            if (ddrp && r.w[t][i] < dw * wsum) {
                                 ++st.skipped;
                                 continue;
                             }
@@ -9959,7 +10255,7 @@ struct Model::Impl {
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
-            const size_t per = (size_t) cols * (ehd + ehd / 32);
+            const size_t per = (size_t) cols * pk.eg_colb;
             const int slot = wp.eg_slot >= 0 ? wp.eg_slot : wp.k % 2;   // (read ahead by the run: two in flight)
             uint8_t* host = c.eg_host[slot] + (size_t) l.eg * c.C * per;
             /*
@@ -10268,7 +10564,7 @@ struct Model::Impl {
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
             const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
-            route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+            route(c.glog + (size_t) r0 * 1024, route_bias(l), l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         const int n_vs = L0.n_slots + (int) L0.host_list.size();
@@ -10600,7 +10896,7 @@ struct Model::Impl {
             if (L[(size_t) il].eg >= 0)
                 for (int k = 0; k < nk; ++k)
                     if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
-        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
+        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * pk.eg_colb;
         auto read_eg = [this, &c, &run, &egu, eg_per](size_t u) {
             if (u >= 2) c.eg_ev[u % 2]->wait_and_throw();
             const int li = egu[u].first, k = egu[u].second;
@@ -10878,7 +11174,7 @@ struct Model::Impl {
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di && !l0.mtp && l0.eg >= 0) egs.push_back(l0.eg);
-        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
+        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * pk.eg_colb;
         auto read_eg = [this, &c, &run, &egs, eg_per](int k) {
             if (k >= 2) c.eg_ev[k % 2]->wait_and_throw();
             for (int li : egs)
@@ -11490,6 +11786,7 @@ struct Model::Impl {
         if (n < 1) return true;
         flow_used.store(true);
         std::lock_guard<std::mutex> warm_lk(warm_mu);   // (the warm-up, if it is running, finishes first)
+        if (!cache_route_refresh(true, err)) return false;
         if (pos + n > o.max_context) {
             err = "the context is full";
             return false;
@@ -12107,6 +12404,7 @@ struct Model::Impl {
             err = "a window of " + std::to_string(T) + " tokens";
             return false;
         }
+        if (!cache_route_refresh(false, err)) return false;
         if (pos + T > o.max_context) {
             err = "the context is full";
             return false;
@@ -12567,10 +12865,15 @@ struct Model::Impl {
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
-            const size_t per = (size_t) cols * (ehd + ehd / 32);
+            const size_t per = (size_t) cols * pk.eg_colb;
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+            const int egf = (int) eg_fmt[(size_t) l.eg];
+            // the device row array's column width: every other format's codes are hd bytes a column (the slot's own
+            // scales follow the codes of the whole token), a Q8_0 table's row is 34 bytes a 32 values with its scale
+            // inside it, which is wider than hd
+            const size_t eb = egf == 4 ? pk.eg_colb : (size_t) ehd;
+            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales | the packed rows]
                 /*
                 DPCT1124:527: cudaMemcpyAsync is migrated to asynchronous memcpy
                 API. While the origin API might be synchronous, it depends on
@@ -12578,10 +12881,11 @@ struct Model::Impl {
                 event return by memcpy API to ensure synchronization behavior.
                 */
                 CK(DPCT_CHECK_ERROR(
-                    s->memcpy(d.eg_rows + (size_t)t * cols * ehd,
-                              src + (size_t)t * per, (size_t)cols * ehd)));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
+                    s->memcpy(d.eg_rows + (size_t)t * cols * eb,
+                              src + (size_t)t * per, (size_t)cols * eb)));
+            uint8_t* sc = d.eg_rows + (size_t) T * cols * eb;
+            if (egf == 4) sc = d.eg_rows;   // (Q8_0: every row's scale is inside it - the dequant reads no scales)
+            for (int t = 0; t < T && egf != 4; ++t)
                 /*
                 DPCT1124:528: cudaMemcpyAsync is migrated to asynchronous memcpy
                 API. While the origin API might be synchronous, it depends on
@@ -12592,8 +12896,8 @@ struct Model::Impl {
                     s->memcpy(sc + (size_t)t * cols * (ehd / 32),
                               src + (size_t)t * per + (size_t)cols * ehd,
                               (size_t)cols * (ehd / 32))));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg]);
-            dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * ehd);
+            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, egf);
+            dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * eb);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
             if (ds4_dbg("DS4_DBG_EG")) {
                 dbg_nf("eg_x", l.il, d.eg_x, (size_t) T * cols * ehd);
@@ -12966,7 +13270,7 @@ struct Model::Impl {
                 na[a - 1] = m;
             }
             tmark(4);   // [lead] routing published (lookahead + gate + publish done)
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+            route_publish(d.glog, route_bias(l), l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
@@ -13163,7 +13467,7 @@ struct Model::Impl {
         gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
-        route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
+        route(d.glog, route_bias(l), l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
               vb.w[0] != 0 ? &vb : nullptr);
         /*
         DPCT1124:535: cudaMemcpyAsync is migrated to asynchronous memcpy API.
