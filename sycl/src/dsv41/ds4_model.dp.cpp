@@ -1994,17 +1994,61 @@ struct Model::Impl {
         */
         dpct::select_device(d.id);
         const size_t b = align256(n * sizeof(T));
-        if (DPCT_CHECK_ERROR(v = (void *)sycl::malloc_device(
-                                 b, dpct::get_in_order_queue())) != 0) {
-            err = "cudaMalloc " + std::to_string(b >> 20) + " MiB on CUDA" + std::to_string(d.id) + " failed";
+        sycl::queue& aq = dpct::get_in_order_queue();
+        static bool said = false;   // once: the device the allocator sees, and what it may hand out
+        if (!said) {
+            said = true;
+            const auto& ad = aq.get_device();
+            std::size_t amax = 0;
+            try { amax = ad.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
+            const auto& sd = d.st->get_device();
+            std::fprintf(stderr, "ds4: [alloc] first dalloc %zu B on dpct dev %d (%s) | queue '%s' | d.st '%s' | "
+                                 "queue==d.st device %d | in_order %d | global %.2f GiB | max_mem_alloc %.2f MiB | "
+                                 "usm device %d shared %d host %d | queue context == device context %d\n",
+                         b, d.id, ad.get_info<sycl::info::device::name>().c_str(),
+                         aq.get_device().get_info<sycl::info::device::name>().c_str(),
+                         sd.get_info<sycl::info::device::name>().c_str(),
+                         (int) (aq.get_device() == sd), (int) aq.is_in_order(),
+                         (double) ad.get_info<sycl::info::device::global_mem_size>() / 1073741824.0,
+                         (double) amax / 1048576.0, (int) ad.has(sycl::aspect::usm_device_allocations),
+                         (int) ad.has(sycl::aspect::usm_shared_allocations),
+                         (int) ad.has(sycl::aspect::usm_host_allocations),
+                         (int) (aq.get_context() == sycl::context(ad)));
+        }
+        // the allocation paths, in order: the queue's, the explicit (device, context) form, an aligned one, then the
+        // shared pool (a warning: a shared buffer is slower, but a pack that runs beats one that stops at 1 MiB)
+        const char* how = "malloc_device";
+        try {
+            v = sycl::malloc_device(b, aq);
+            if (v == nullptr) { how = "malloc_device(dev,ctx)"; v = sycl::malloc_device(b, aq.get_device(), aq.get_context(), sycl::property_list{}); }
+            if (v == nullptr) { how = "aligned_alloc_device"; v = sycl::aligned_alloc_device((size_t) 64, b, aq.get_device(), aq.get_context(), sycl::property_list{}); }
+            if (v == nullptr) {
+                how = "malloc_shared";
+                v = sycl::malloc_shared(b, aq);
+                if (v != nullptr)
+                    std::fprintf(stderr, "ds4: [alloc] %zu B came from the SHARED pool (no device allocation on '%s')\n",
+                                 b, aq.get_device().get_info<sycl::info::device::name>().c_str());
+            }
+        } catch (std::exception& e) {
+            err = std::string("alloc ") + how + " " + std::to_string(b >> 20) + " MiB on " +
+                  aq.get_device().get_info<sycl::info::device::name>() + " threw: " + e.what();
+            return false;
+        }
+        if (v == nullptr) {
+            err = "alloc " + std::to_string(b >> 20) + " MiB on " + aq.get_device().get_info<sycl::info::device::name>() +
+                  " failed (every path returned null)";
             return false;
         }
         // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
         // does not order against - a zeroing still queued there could wipe the weights just copied
-        if (DPCT_CHECK_ERROR(d.st->memset(v, 0, b)) != 0 ||
-            DPCT_CHECK_ERROR(d.st->wait()) != 0) {
-            sycl::free(v, dpct::get_in_order_queue());
-            err = "zeroing " + std::to_string(b >> 20) + " MiB on CUDA" + std::to_string(d.id) + " failed";
+        try {
+            aq.wait_and_throw();                      // (the allocation itself, before the first submission)
+            d.st->memset(v, 0, b).wait_and_throw();
+        } catch (std::exception& e) {
+            std::fprintf(stderr, "ds4: [alloc] %zu B came from %s (%p) but zeroing it failed: %s\n", b, how, v, e.what());
+            sycl::free(v, aq);
+            err = "zeroing " + std::to_string(b >> 20) + " MiB on " + aq.get_device().get_info<sycl::info::device::name>() +
+                  " failed: " + e.what();
             return false;
         }
         d.allocs.push_back(v);
@@ -2780,7 +2824,70 @@ struct Model::Impl {
     }
 
     // ---- loading
+    // ---- the allocation probe: what the SYCL runtime's device really advertises, and which of the allocation paths
+    // work on it.  DS4_DALLOC_PROBE=1 runs this and exits, before any pack is read:
+    //     DS4_DALLOC_PROBE=1 strata-dsv41 --pack anywhere
+    // (a first `dalloc` that cannot even zero 1 MiB says nothing about the model, so the answer has to come from the
+    // runtime's own numbers: max_mem_alloc_size, USM aspects, and whether the queue's device/context agree)
+    static void device_probe() {
+        unsigned n = 0;
+        try { n = dpct::device_count(); } catch (std::exception& e) { std::printf("probe: device_count threw %s\n", e.what()); }
+        std::printf("probe: dpct::device_count() = %u\n", n);
+        for (unsigned i = 0; i < n; ++i) {
+            auto& dv = dpct::get_device(i);
+            std::printf("  [%u] '%s' | global %.2f GiB | max_mem_alloc %.2f MiB | usm device %d shared %d host %d system %d"
+                        " | cpu %d gpu %d | driver '%s' %.1f\n", i,
+                        dv.get_info<sycl::info::device::name>().c_str(),
+                        (double) dv.get_info<sycl::info::device::global_mem_size>() / 1073741824.0,
+                        (double) dv.get_info<sycl::info::device::max_mem_alloc_size>() / 1048576.0,
+                        (int) dv.has(sycl::aspect::usm_device_allocations),
+                        (int) dv.has(sycl::aspect::usm_shared_allocations),
+                        (int) dv.has(sycl::aspect::usm_host_allocations),
+                        (int) dv.has(sycl::aspect::usm_system_allocations),
+                        (int) dv.is_cpu(), (int) dv.is_gpu(),
+                        dv.get_info<sycl::info::device::driver_version>().c_str(),
+                        (double) dv.get_info<sycl::info::device::max_clock_frequency>() / 1000.0);
+        }
+        const unsigned dev = 0;
+        dpct::select_device(dev);
+        sycl::queue& q0 = dpct::get_in_order_queue();
+        std::printf("probe: current dpct device %u, queue device '%s', in_order %d, same context as device: %d\n", dev,
+                    q0.get_device().get_info<sycl::info::device::name>().c_str(), (int) q0.is_in_order(),
+                    (int) (q0.get_context() == sycl::context(q0.get_device())));
+        const size_t sizes[] = {1u << 20, 16u << 20, 64u << 20};
+        for (size_t b : sizes) {
+            for (int how = 0; how < 5; ++how) {
+                const char* name = how == 0 ? "malloc_device(size,queue)" : how == 1 ? "malloc_device(dev,ctx)"
+                                 : how == 2 ? "aligned_alloc_device(64)" : how == 3 ? "malloc_shared" : "fresh ctx+queue";
+                void* p = nullptr;
+                sycl::queue* qq = &q0;
+                sycl::context fresh_ctx(q0.get_device());
+                sycl::queue fresh_q(fresh_ctx, q0.get_device(), sycl::property::queue::in_order());
+                try {
+                    switch (how) {
+                        case 0: p = sycl::malloc_device(b, q0); break;
+                        case 1: p = sycl::malloc_device(b, q0.get_device(), q0.get_context(), sycl::property_list{}); break;
+                        case 2: p = sycl::aligned_alloc_device((size_t) 64, b, q0.get_device(), q0.get_context(), sycl::property_list{}); break;
+                        case 3: p = sycl::malloc_shared(b, q0); break;
+                        default: qq = &fresh_q; p = sycl::malloc_device(b, fresh_q); break;
+                    }
+                    if (!p) { std::printf("  %6.0f MiB %-28s -> null\n", (double) b / 1048576.0, name); continue; }
+                    qq->memset(p, 0, b).wait_and_throw();
+                    std::printf("  %6.0f MiB %-28s -> %p, memset OK\n", (double) b / 1048576.0, name, p);
+                } catch (std::exception& e) {
+                    std::printf("  %6.0f MiB %-28s -> FAILED: %s\n", (double) b / 1048576.0, name, e.what());
+                }
+                if (p) { try { sycl::free(p, how == 4 ? fresh_q : q0); } catch (...) {} }
+            }
+        }
+    }
+
     bool load(const Options& opt, std::string& err) {
+        if (std::getenv("DS4_DALLOC_PROBE") != nullptr) {   // (self-test, no pack: what the runtime really offers)
+            device_probe();
+            std::fflush(stdout);
+            std::exit(0);
+        }
         o = opt;
         const double t0 = now_ms();
         // [drop] which mode the expert drop runs in: one line at start-up, so a run says whether a file drives it
