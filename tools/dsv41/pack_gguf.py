@@ -171,6 +171,17 @@ ALIASES = {
 }
 
 
+def load_dense_adapt():
+    """dense_adapt.py, from this file's folder: the dense matrices the engine's mat() does not take, re-encoded."""
+    import importlib.util
+    here = pathlib.Path(__file__).resolve().parent
+    spec = importlib.util.spec_from_file_location("dense_adapt", here / "dense_adapt.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["dense_adapt"] = mod      # (its workers pickle by module name)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def geometry(kv: dict, vocab: int) -> dict:
     """config.json's text_config names (what the engine reads) from the GGUF's deepseek41.* keys."""
     a = kv["general.architecture"]
@@ -479,6 +490,16 @@ def main() -> int:
     ap.add_argument("--skip-tensors", help="a regex of the GGUF's tensor names to leave out (a --dense-override supplies them "
                                            "instead): e.g. attn_output_a, for a quant that stores the grouped wo_a as one "
                                            "interleaved 3-D tensor instead of o_groups matrices")
+    ap.add_argument("--adapt-dense", metavar="DIR",
+                    help="re-encode the dense matrices (attention, shared experts, compressor, indexer, Engram wkv, head) whose "
+                         "ggml type the engine's dense path does not load into Q8_0, through ggml's codecs, and pack them from "
+                         "DIR (dense.bin + dense.json, the --dense-override format).  The types the engine takes are BF16 / "
+                         "Q8_0 / Q4_K / Q5_K / Q6_K (ds4_model.dp.cpp's mat(); anything else answers 'not an EXL3 matrix in the pack')")
+    ap.add_argument("--adapt-to", default="Q8_0", choices=["Q8_0", "Q6_K", "Q5_K", "Q4_K"],
+                    help="the type --adapt-dense writes (default Q8_0)")
+    ap.add_argument("--adapt-lib", default="/data/llama-main/build-icpx/bin/libggml-base.so",
+                    help="libggml-base.so: the reference dequantize_row_* / ggml_quantize_chunk --adapt-dense converts with")
+    ap.add_argument("--adapt-jobs", type=int, default=8, help="--adapt-dense workers")
     ap.add_argument("--engram", help="the folder of the Engram tables' GGUF set, for a quant that leaves them out "
                                      "(default: <model>/../Engram, when it is whole)")
     ap.add_argument("--engram-meta", help="a GGUF whose metadata carries the Engram's hash parameters (llama.cpp's ple.* / "
@@ -647,6 +668,25 @@ def main() -> int:
     # the DSpark drafter (drafter_pack.py's dspark.bin beside the quants' folders, from DeepSeek's checkpoint): its
     # three blocks as mtp.0-2, so the engine drafts with them
     files = names
+    # the dense matrices the engine's dense path does not take (a Q2_K / Q3_K attention, say): re-encoded into a
+    # dense.bin / dense.json override folder, which the loop below then packs instead of the originals
+    if a.adapt_dense:
+        ada = load_dense_adapt()
+        ada._init(a.adapt_lib)
+        dirp = pathlib.Path(a.adapt_dense).expanduser().resolve()
+        sel = ada.plan(tensors) + ada.plan_float(tensors)
+        if not sel:
+            print("dense adapt: every dense matrix is already a type the engine loads (%s)"
+                  % "/".join(ada.WHITELIST))
+        else:
+            by = {}
+            for t in sel:
+                by.setdefault(t[1], 0)
+                by[t[1]] += 1
+            print("dense adapt: %d tensors the engine does not load (%s); dense matrices -> %s, float side -> F32"
+                  % (len(sel), ", ".join("%s %d" % (k, v) for k, v in sorted(by.items())), a.adapt_to))
+            ada.convert(sel, files, str(model), dirp, a.adapt_to, a.adapt_lib, a.adapt_jobs, log=print)
+            a.dense_override = [str(dirp)] + list(a.dense_override or [])
     if eg_from:
         print("Engram tables from %s (%d shards)" % (eg_dir, len(eg_from)))
     # experts of a second requantized model replace the main one's for some roles / layers (the byte layouts are per tensor: any mix of types)

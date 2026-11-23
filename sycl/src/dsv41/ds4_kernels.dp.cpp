@@ -2899,6 +2899,22 @@ __dpct_inline__ float q8_0_value(const uint8_t *b, int e) {
                .convert<float, sycl::rounding_mode::automatic>()[0] *
            (float) ((const int8_t *) b)[2 + e];
 }
+// ggml's Q2_K: one superblock a 256 values in 84 bytes - 16 scale bytes (a 4-bit scale and a 4-bit minimum for each
+// 16-value group), 64 bytes of 2-bit codes in four planes, then d and dmin as fp16.  A GGUF whose n-gram table is Q2_K
+// (unsloth's plain Q2_K quants keep it at the model's own type) has one of these a row, so the Engram reader's fmt 5
+// is this decode (dequantize_row_q2_K).
+__dpct_inline__ float q2k_value(const uint8_t *b, int e) {
+    const uint8_t *sc = b;              // [16]
+    const uint8_t *q = b + 16;          // [64]
+    const float d = sycl::vec<sycl::half, 1>(sycl::bit_cast<sycl::half, unsigned short>(*(const uint16_t *) (b + 80)))
+                        .convert<float, sycl::rounding_mode::automatic>()[0];
+    const float dmin = sycl::vec<sycl::half, 1>(sycl::bit_cast<sycl::half, unsigned short>(*(const uint16_t *) (b + 82)))
+                           .convert<float, sycl::rounding_mode::automatic>()[0];
+    const int half = e / 128, loc = e % 128, g = loc / 64, r = loc % 64, j = r / 16, l = r % 16;
+    const uint8_t s = sc[(size_t) half * 8 + 2 * j + g];
+    const uint8_t code = (uint8_t) (((q + (size_t) half * 32)[l + (g ? 16 : 0)] >> (2 * j)) & 3);
+    return d * (float) (s & 0xF) * (float) code - dmin * (float) (s >> 4);
+}
 
 void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, int hd,
                                       float* __restrict__ out, int fmt) {
@@ -2910,6 +2926,13 @@ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __re
         for (int e = item_ct1.get_local_id(2); e < hd;
              e += item_ct1.get_local_range(2))
             out[(size_t) r * hd + e] = q8_0_value(rows + (size_t) r * st + (size_t) (e / 32) * 34, e % 32);
+        return;
+    }
+    if (fmt == 5) {   // (ggml Q2_K superblocks at the row's start: 84 bytes a 256 values, inside the hd-byte slot)
+#pragma unroll
+        for (int e = item_ct1.get_local_id(2); e < hd;
+             e += item_ct1.get_local_range(2))
+            out[(size_t) r * hd + e] = q2k_value(rows + (size_t) r * hd + (size_t) (e / 256) * 84, e % 256);
         return;
     }
     if (fmt == 1) {   // (ggml Q6_K superblocks at the row's start)
@@ -4063,6 +4086,13 @@ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_t per, int 
         for (int e = item_ct1.get_local_id(2); e < hd;
              e += item_ct1.get_local_range(2))
             out[(size_t) r * hd + e] = q8_0_value(rows + (size_t) (e / 32) * 34, e % 32);
+        return;
+    }
+    if (fmt == 5) {   // (ggml Q2_K superblocks at the row's start)
+#pragma unroll
+        for (int e = item_ct1.get_local_id(2); e < hd;
+             e += item_ct1.get_local_range(2))
+            out[(size_t) r * hd + e] = q2k_value(rows + (size_t) (e / 256) * 84, e % 256);
         return;
     }
     if (fmt == 1) {   // (ggml Q6_K superblocks at the row's start)

@@ -3599,6 +3599,8 @@ struct Model::Impl {
                     fmt = 2;
                 } else if (tw->dtype == "Q8_0") {
                     fmt = 4;   // (llama.cpp's per_layer_token_embd: 34 bytes a 32 values, the block's fp16 scale inside)
+                } else if (tw->dtype == "Q2_K") {
+                    fmt = 5;   // (a GGUF that leaves the table in the model's own type: 84 bytes a 256 values)
                 } else if (pk.get("layers." + id + ".engram.embed.scale") != nullptr) {
                     fmt = 3;   // (an old pack: FP8 codes in one tensor, their E8M0 scales in another)
                 } else {
@@ -3621,6 +3623,11 @@ struct Model::Impl {
                 if (fmt == 4 && pk.eg_hd % 32 != 0) {
                     err = "Engram layer " + id + ": Q8_0 rows of " + std::to_string(pk.eg_hd) +
                           " values (not whole blocks of 32)";
+                    return false;
+                }
+                if (fmt == 5 && pk.eg_hd % 256 != 0) {
+                    err = "Engram layer " + id + ": Q2_K rows of " + std::to_string(pk.eg_hd) +
+                          " values (not whole superblocks of 256)";
                     return false;
                 }
                 // h_eg lays the layers' rows one after the other at ONE slot width (pk.eg_colb, the widest) and the
@@ -7943,6 +7950,9 @@ struct Model::Impl {
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else if (q8) {   // (the whole packed row: its scales are inside it)
                             r.n = (uint32_t) (hd / 32 * 34);
+                            r.off = tw->off + (uint64_t) id * r.n;
+                        } else if (fmt == 5) {   // (Q2_K: 84 bytes a 256 values, its scales inside the block)
+                            r.n = (uint32_t) (hd / 256 * 84);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else {
                             r.n = (uint32_t) hd;
