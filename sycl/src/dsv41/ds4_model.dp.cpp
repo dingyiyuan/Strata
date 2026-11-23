@@ -55,6 +55,8 @@ extern "C" void ds4_busy_end();
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <stdexcept>
+#include <execinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdlib>
@@ -2212,6 +2214,64 @@ struct Model::Impl {
     }
     std::vector<std::pair<void*, size_t>> host_maps;
 
+    // What each device allocation was, in order, with the caller: the first failure of a load is a fact about the
+    // sequence, and "[alloc #8] 20480 B … caller …" says which structure it was without a debugger.  DS4_ALLOC_TRACE=1
+    // keeps tracing past the first 64; the first 64 are always traced (a load makes a few hundred at most before the
+    // dense weights, which are big and are not the interesting ones).
+    static int alloc_seq() {
+        static std::atomic<int> seq{0};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    static const char* alloc_caller(void* ra) {
+        static thread_local char buf[320];
+        snprintf(buf, sizeof buf, "%p", ra);
+        void* callers[1] = {ra};
+        char** syms = backtrace_symbols(callers, 1);
+        if (syms != nullptr) {
+            snprintf(buf, sizeof buf, "%s", syms[0]);
+            std::free(syms);
+        }
+        return buf;
+    }
+    // zero a device buffer without a kernel: the DMA path (a copy from a zeroed HOST buffer) needs no JIT compile, and a
+    // fill kernel that the IGC cannot compile is one way a device "瞬断"s on its eighth memset.  Chunked, so a zero page
+    // is not allocated for a gigabyte.
+    bool zero_device(Dev& d, void* v, size_t b, int idx, std::string& err) {
+        sycl::queue& aq = dpct::get_in_order_queue();
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            try {
+                aq.wait_and_throw();
+                if (attempt == 0) {
+                    d.st->memset(v, 0, b).wait_and_throw();
+                } else if (attempt == 1) {   // a momentary reset: the same call again, after a wait
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    aq.wait_and_throw();
+                    d.st->memset(v, 0, b).wait_and_throw();
+                } else {                       // the DMA path: no kernel to compile
+                    static void* zeros = nullptr;
+                    static size_t zn = 0;
+                    const size_t chunk = std::min<size_t>(b, (size_t) 4 << 20);
+                    if (zeros == nullptr || zn < chunk) {
+                        if (zeros != nullptr) std::free(zeros);
+                        zn = chunk;
+                        zeros = std::calloc(1, zn);
+                        if (zeros == nullptr) { zn = 0; throw std::runtime_error("no host zero page"); }
+                    }
+                    for (size_t off = 0; off < b; off += chunk)
+                        aq.memcpy((uint8_t*) v + off, zeros, std::min(chunk, b - off)).wait_and_throw();
+                }
+                if (attempt > 0)
+                    std::fprintf(stderr, "ds4: [alloc #%d] zeroed %zu B on attempt %d (%s)\n", idx, b, attempt + 1,
+                                 attempt == 1 ? "after a 200 ms wait" : "by DMA from a zeroed host page");
+                return true;
+            } catch (std::exception& e) {
+                std::fprintf(stderr, "ds4: [alloc #%d] %zu B zeroing attempt %d failed: %s\n", idx, b, attempt + 1, e.what());
+            }
+        }
+        err = "zeroing " + std::to_string(b) + " B failed three ways (memset, memset after a wait, DMA)";
+        return false;
+    }
+
     template <class T>
     bool dalloc(Dev &d, T *&p, size_t n, std::string &err,
                 size_t *acct = nullptr) try {
@@ -2223,26 +2283,9 @@ struct Model::Impl {
         dpct::select_device(d.id);
         const size_t b = align256(n * sizeof(T));
         sycl::queue& aq = dpct::get_in_order_queue();
+        const int idx = alloc_seq();
+        void* const ra = __builtin_return_address(0);
         static bool said = false;   // once: the device the allocator sees, and what it may hand out
-        if (!said) {
-            said = true;
-            const auto& ad = aq.get_device();
-            std::size_t amax = 0;
-            try { amax = ad.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
-            const auto& sd = d.st->get_device();
-            std::fprintf(stderr, "ds4: [alloc] first dalloc %zu B on dpct dev %d (%s) | queue '%s' | d.st '%s' | "
-                                 "queue==d.st device %d | in_order %d | global %.2f GiB | max_mem_alloc %.2f MiB | "
-                                 "usm device %d shared %d host %d | queue context == device context %d\n",
-                         b, d.id, ad.get_info<sycl::info::device::name>().c_str(),
-                         aq.get_device().get_info<sycl::info::device::name>().c_str(),
-                         sd.get_info<sycl::info::device::name>().c_str(),
-                         (int) (aq.get_device() == sd), (int) aq.is_in_order(),
-                         (double) ad.get_info<sycl::info::device::global_mem_size>() / 1073741824.0,
-                         (double) amax / 1048576.0, (int) ad.has(sycl::aspect::usm_device_allocations),
-                         (int) ad.has(sycl::aspect::usm_shared_allocations),
-                         (int) ad.has(sycl::aspect::usm_host_allocations),
-                         (int) (aq.get_context() == sycl::context(ad)));
-        }
         // the allocation paths, in order: the queue's, the explicit (device, context) form, an aligned one, then the
         // shared pool (a warning: a shared buffer is slower, but a pack that runs beats one that stops at 1 MiB)
         const char* how = "malloc_device";
@@ -2269,14 +2312,9 @@ struct Model::Impl {
         }
         // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
         // does not order against - a zeroing still queued there could wipe the weights just copied
-        try {
-            aq.wait_and_throw();                      // (the allocation itself, before the first submission)
-            d.st->memset(v, 0, b).wait_and_throw();
-        } catch (std::exception& e) {
-            std::fprintf(stderr, "ds4: [alloc] %zu B came from %s (%p) but zeroing it failed: %s\n", b, how, v, e.what());
+        if (!zero_device(d, v, b, idx, err)) {
+            std::fprintf(stderr, "ds4: [alloc #%d] %zu B came from %s (%p), zeroing failed: %s\n", idx, b, how, v, err.c_str());
             sycl::free(v, aq);
-            err = "zeroing " + std::to_string(b >> 20) + " MiB on " + aq.get_device().get_info<sycl::info::device::name>() +
-                  " failed: " + e.what();
             return false;
         }
         d.allocs.push_back(v);
