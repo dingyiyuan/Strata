@@ -712,6 +712,52 @@ static inline unsigned int get_tid() {
 #endif
 }
 
+/// The device filter: STRATA_DEVICE_FILTER=<substring of a device's name> keeps only the devices whose name contains it
+/// (case-insensitive).  The device manager gives every SYCL device its own context and two queues, and on this oneAPI /
+/// NEO build a process that holds several contexts cannot allocate more than about 8 GiB of USM device memory - a single
+/// -context program reaches 12 GiB on the same card - so a run that uses one card must not build contexts for the rest.
+namespace device_filter {
+inline std::string lower(std::string v) {
+  for (char &c : v) c = (char) std::tolower((unsigned char) c);
+  return v;
+}
+inline std::string wanted() {
+  const char *p = std::getenv("STRATA_DEVICE_FILTER");
+  return p == nullptr ? std::string() : lower(p);
+}
+inline std::string name_of(const sycl::device &d) {
+  try { return d.get_info<sycl::info::device::name>(); } catch (...) {}
+  return std::string();
+}
+inline bool keep(const sycl::device &d, const std::string &want) {
+  if (want.empty()) return true;
+  return lower(name_of(d)).find(want) != std::string::npos;
+}
+inline bool integrated(const sycl::device &d) {
+  try { if (d.get_info<sycl::info::device::host_unified_memory>()) return true; } catch (...) {}
+  try {
+    const size_t gm = d.get_info<sycl::info::device::global_mem_size>();
+    const size_t mx = d.get_info<sycl::info::device::max_mem_alloc_size>();
+    return mx > 0 && gm > (size_t) 8 * mx;
+  } catch (...) {}
+  return false;
+}
+/// the device to run on: the first discrete GPU that passes the filter (an integrated GPU reports the host's RAM as its
+/// own and a budget from it is fiction), else the first GPU that passes, else whatever the default selector says.
+inline sycl::device pick_default(const std::string &want) {
+  try {
+    std::vector<sycl::device> all = sycl::device::get_devices();
+    for (int pass = 0; pass < 2; ++pass)
+      for (auto &d : all) {
+        if (!d.is_gpu() || !keep(d, want)) continue;
+        if (pass == 0 && integrated(d)) continue;
+        return d;
+      }
+  } catch (...) {}
+  return sycl::device(sycl::default_selector_v);
+}
+}  // namespace device_filter
+
 /// device manager
 class dev_mgr {
 public:
@@ -847,8 +893,10 @@ public:
 private:
   mutable std::recursive_mutex m_mutex;
   dev_mgr() {
-    sycl::device default_device =
-        sycl::device(sycl::default_selector_v);
+    // Only the devices the run can use get a context and two queues here (device_filter::wanted, and the default one is
+    // a discrete GPU when there is one): every extra context costs the process a slice of its USM device budget.
+    const std::string want = device_filter::wanted();
+    sycl::device default_device = device_filter::pick_default(want);
     _devs.push_back(std::make_shared<device_ext>(default_device));
 
     std::vector<sycl::device> sycl_all_devs =
@@ -858,6 +906,9 @@ private:
       _cpu_device = 0;
     for (auto &dev : sycl_all_devs) {
       if (dev == default_device) {
+        continue;
+      }
+      if (!device_filter::keep(dev, want)) {
         continue;
       }
       _devs.push_back(std::make_shared<device_ext>(dev));

@@ -1631,6 +1631,12 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    // A run that names its card builds contexts only for that card.  dpct's device manager gives every SYCL device its own
+    // context and two queues, and on this oneAPI/NEO build a process holding several contexts cannot allocate more than
+    // about 8 GiB of USM device memory (a single-context program reaches 12 GiB on the same card) - so the device list is
+    // filtered before the first dpct call, which is what STRATA_DEVICE_FILTER does.
+    if (!o.gpu_names.empty() && std::getenv("STRATA_DEVICE_FILTER") == nullptr)
+        setenv("STRATA_DEVICE_FILTER", o.gpu_names[0].c_str(), 0);
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
