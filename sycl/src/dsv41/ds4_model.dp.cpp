@@ -1109,6 +1109,14 @@ static long long g_alloc_count = 0, g_alloc_bytes = 0, g_max_alloc = 0;
 // names the structure instead of leaving a size and a caller offset
 static thread_local std::string g_cur_tensor;
 
+// the device's free and total memory, in GiB (the two numbers a budget line and a big allocation are judged by)
+static double dev_free_gib(double* total = nullptr) {
+    size_t fr = 0, tot = 0;
+    try { dpct::get_current_device().get_memory_info(fr, tot); } catch (...) {}
+    if (total != nullptr) *total = (double) tot / 1073741824.0;
+    return (double) fr / 1073741824.0;
+}
+
 static int ctx_refcount() {
     try { return (int) dpct::get_in_order_queue().get_context().get_info<sycl::info::context::reference_count>(); }
     catch (...) { return -1; }
@@ -2633,6 +2641,7 @@ struct Model::Impl {
         */
         CK(DPCT_CHECK_ERROR(
             dpct::get_in_order_queue().memcpy(dst, tmp.data(), t.bytes)));
+        dpct::get_in_order_queue().wait_and_throw();   // (tmp dies here: the copy cannot be left outstanding)
         return true;
     }
     catch (sycl::exception const &exc) {
@@ -2675,6 +2684,9 @@ struct Model::Impl {
             w.swap(p);
         }
         uint8_t* dp = nullptr;
+        if (w.size() >= ((size_t) 32 << 20))
+            ds4_trace("ds4: [big] %s %s %dx%d %.1f MB, free %.2f GiB before the allocation\n", pre.c_str(),
+                      t.dtype.c_str(), n, k, (double) w.size() / 1e6, dev_free_gib());
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
         /*
         DPCT1093:285: The "d.id" device may be not the one intended for use.
@@ -2689,6 +2701,11 @@ struct Model::Impl {
         */
         CK(DPCT_CHECK_ERROR(
             dpct::get_in_order_queue().memcpy(dp, w.data(), w.size())));
+        dpct::get_in_order_queue().wait_and_throw();   // (w / v / q die here)
+        dpct::get_in_order_queue().wait_and_throw();   // (w dies here: the copy cannot be left outstanding)
+        if (w.size() >= ((size_t) 32 << 20))
+            ds4_trace("ds4: [big] %s %s %dx%d %.1f MB copied, free %.2f GiB\n", pre.c_str(), t.dtype.c_str(), n, k,
+                      (double) w.size() / 1e6, dev_free_gib());
         m = x3::Mat{};
         m.fmt = gg::kFmtGG;
         m.K = ggt;
@@ -2747,6 +2764,9 @@ struct Model::Impl {
             w.swap(p);
         }
         uint8_t* dp = nullptr;
+        if (w.size() >= ((size_t) 32 << 20))
+            ds4_trace("ds4: [big] %s %s %dx%d %.1f MB, free %.2f GiB before the allocation\n", pre.c_str(),
+                      t.dtype.c_str(), n, k, (double) w.size() / 1e6, dev_free_gib());
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
         /*
         DPCT1093:287: The "d.id" device may be not the one intended for use.
@@ -2761,6 +2781,7 @@ struct Model::Impl {
         */
         CK(DPCT_CHECK_ERROR(
             dpct::get_in_order_queue().memcpy(dp, w.data(), w.size())));
+        dpct::get_in_order_queue().wait_and_throw();   // (w / v / q die here)
         m = x3::Mat{};
         m.fmt = q8 ? gg::kFmtQ8_0 : gg::kFmtBF16;
         m.raw = dp;
@@ -2930,6 +2951,7 @@ struct Model::Impl {
         */
         CK(DPCT_CHECK_ERROR(
             dpct::get_in_order_queue().memcpy(p, v.data(), n * 4)));
+        dpct::get_in_order_queue().wait_and_throw();   // (the host temporary dies here)
         return true;
     }
     catch (sycl::exception const &exc) {
@@ -3035,6 +3057,7 @@ struct Model::Impl {
         */
         CK(DPCT_CHECK_ERROR(
             dpct::get_in_order_queue().memcpy(p, q.data(), nb * 34)));
+        dpct::get_in_order_queue().wait_and_throw();   // (the host temporary dies here)
         return true;
     }
     catch (sycl::exception const &exc) {
