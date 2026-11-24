@@ -8549,10 +8549,18 @@ struct Model::Impl {
         int64_t hits = 0;
         {
             std::lock_guard<std::mutex> lk(eg_cache_mu);
+            // A column's slot is the table type's row bytes (pk.eg_colb): a Q8_0 column is 272 bytes for hd 256, so the
+            // dequant kernels' own row stride (hd / 32 * 34) only matches if the staging uses the same - with hd's 256
+            // the rows overlapped by 16 bytes each and the scales were read from the middle of a block (NaN hidden
+            // states on the UD hybrid pack, 2026-11-25).  For a table whose row fits inside hd (Q6_K 210, IQ4_NL 144,
+            // Q2_K 84) the slot is hd and nothing changes.
+            // (a Q8_0 column is pk.eg_colb = 272 bytes; every other table type's row fits in hd and the kernels stride
+            //  by hd - so cst must be exactly what the kernel's `st` is, or the two disagree)
+            const size_t cst = q8 ? (size_t) (per / (size_t) std::max(1, cols)) : (size_t) hd;
             for (int t = 0; t < T; ++t) {
                 const int64_t p = p0 + t;
                 uint8_t* rows = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
-                uint8_t* scales = rows + (size_t) cols * hd;
+                uint8_t* scales = rows + (size_t) cols * cst;
                 if (ctoks[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
                     std::memset(rows, 0, per);
                     continue;
@@ -8570,12 +8578,12 @@ struct Model::Impl {
                     for (int h = 0; h < pk.eg_heads; ++h) {
                         const int c = (n - 1) * pk.eg_heads + h;
                         const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] + pk.eg_off[(size_t) li * cols + c];
-                        uint8_t* rd = rows + (size_t) c * hd;
+                        uint8_t* rd = rows + (size_t) c * cst;
                         uint8_t* sd = scales + (size_t) c * (hd / 32);
                         const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
                         if (const uint8_t* hit = eg_cache.find(key)) {
-                            std::memcpy(rd, hit, q8 ? per / (size_t) cols : (size_t) hd);
-                            if (!q8) std::memcpy(sd, hit + hd, (size_t) hd / 32);
+                            std::memcpy(rd, hit, cst);
+                            if (!q8) std::memcpy(sd, hit + cst, (size_t) hd / 32);
                             ++hits;
                             continue;
                         }
