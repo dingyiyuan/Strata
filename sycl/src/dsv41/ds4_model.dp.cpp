@@ -12626,6 +12626,21 @@ struct Model::Impl {
                 if (fp != fp_last) {   // (the run advanced: the deadline moves with it)
                     fp_last = fp;
                     t_wait0 = std::chrono::steady_clock::now();
+                } else {
+                    // still where it was: say so every 30 s, so a chunk reading its experts off a slow disk reads as
+                    // slow rather than silent (the counters only move between layers, not while a read is in flight)
+                    static thread_local double said_s = 0;
+                    const double now_s = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t_wait0).count();
+                    if (now_s - said_s >= 30.0) {
+                        said_s = now_s;
+                        std::string who;
+                        for (size_t di = 0; di < workers.size(); ++di)
+                            if (!workers[di]->idle())
+                                who += " " + std::to_string(di) + " (" + workers[di]->stage_str() + ")";
+                        ds4_trace("ds4: [prompt] %.0f s without a layer boundary:%s; the bound is %d ms (DS4_WAIT_S)\n",
+                                  now_s, who.c_str(), wait_ms);
+                    }
                 }
             }
             if (wait_ms > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
