@@ -2760,9 +2760,17 @@ static void exp2p_warn(const char* what, const char* why) {
 
 bool set_gate_up_2ph(const SetArgs& a, dpct::queue_ptr s) {
     // iq_dequant_f16 对非 IQ 类型会 std::exit(1)：类型不对就老老实实回退，绝不能让它把引擎带走
+    // （而且它认的是一张具体的表：Q3_K/Q4_K/Q5_K 在，Q2_K 不在——本 pack 的 Q2_K 专家有 183.6 GB，所以
+    //  supported() 为真还不够，还要问 iq_dequant_f16_takes()。2026-11-24：长提示 rows=104 正是挂在
+    //  "iq_dequant_f16: bad arguments" 上。）
     if (!supported(a.tg) || a.xf == nullptr || a.idx == nullptr || a.h == nullptr) {
         exp2p_say("gate/up:NO-TAKEOVER", "guard (type=%d supported=%d xf=%d idx=%d h=%d)", (int) a.tg,
                   (int) supported(a.tg), (int) (a.xf != nullptr), (int) (a.idx != nullptr), (int) (a.h != nullptr));
+        return false;
+    }
+    if (!strata::kernels::iq_dequant_f16_takes(a.tg)) {
+        exp2p_say("gate/up:NO-TAKEOVER", "type %d is not one iq_dequant_f16 dequantizes (Q2_K is not in its table)",
+                  (int) a.tg);
         return false;
     }
     if (a.n_embd % 256 != 0 || a.n_ff % 256 != 0) {
@@ -2807,6 +2815,11 @@ bool set_down_2ph(const SetArgs& a, dpct::queue_ptr s) {
     if (!supported(a.td) || a.xh == nullptr || a.y == nullptr) {
         exp2p_say("down:NO-TAKEOVER", "guard (type=%d supported=%d xh=%d y=%d)", (int) a.td, (int) supported(a.td),
                   (int) (a.xh != nullptr), (int) (a.y != nullptr));
+        return false;
+    }
+    if (!strata::kernels::iq_dequant_f16_takes(a.td)) {
+        exp2p_say("down:NO-TAKEOVER", "type %d is not one iq_dequant_f16 dequantizes (Q2_K is not in its table)",
+                  (int) a.td);
         return false;
     }
     if (a.n_embd % 256 != 0 || a.n_ff % 256 != 0) {
