@@ -12435,6 +12435,11 @@ struct Model::Impl {
         // kv_only, the cut's chunk through those over all its rows and through the rest from the cut on (Run::r0, a
         // view of its buffers), the chunks after it through every layer - each layer's experts read as without the
         // skip.  One GPU (DS4_YOCO=1; 0: off); not with every row's logits (tests)
+        if (chunk <= 0) {
+            std::fprintf(stderr, "ds4: prefill chunk is %d (n %d, chunk_min %d): a chunk of 0 has no rows to split\n", chunk,
+                         n, chunk_min);
+            return false;
+        }
         const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
         // [65600] REVERTED (measured): forcing the skip off where nc > 2 bought nothing.  65,600 rows with the skip
         // already off (DS4_YOCO=0, every one of the 40 layers) stands in the same wait at the same chunk and layer, so

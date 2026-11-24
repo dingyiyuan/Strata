@@ -27,9 +27,15 @@
 #include <sys/resource.h>   // getrusage: the decode's minor / major faults (proc_counters)
 #if defined(__APPLE__)
 #include <execinfo.h>
+#include <fcntl.h>
 #include <csignal>
 #include <unistd.h>
 #include <libproc.h>   // proc_pid_rusage: the bytes this process had the storage read (io_read_bytes)
+#elif defined(__linux__)
+#include <execinfo.h>   // backtrace / backtrace_symbols_fd: DS4_CRASH_TRACE prints where a fatal signal was
+#include <fcntl.h>
+#include <csignal>
+#include <unistd.h>
 #endif
 #include "ds4_launch.h"   // ds4_dbg
 #include "ds4_model.hpp"
@@ -1507,6 +1513,33 @@ int main(int argc, char** argv) {
     if (std::getenv("DS4_DALLOC_PROBE") != nullptr && ds4_alloc_probe != nullptr) return ds4_alloc_probe();
 #if defined(STRATA_METAL)
     if (argc > 1 && std::string(argv[1]) == "--sampler-test") return sampler_stat::run(argc - 1, argv + 1);   // (the sampler's statistics harness)
+#endif
+#if !defined(__APPLE__) && !defined(_WIN32)
+    // DS4_CRASH_TRACE=1 (or DS4_BT=1): a fatal signal prints its backtrace before the process goes - the addresses carry
+    // their file offsets ("binary(+0x12345)"), so addr2line resolves them without a debugger or a rebuilt binary.  Written
+    // to stderr and, when DS4_TRACE_FILE is set, to that file too (a wrapper may swallow stderr for a long time).
+    if (std::getenv("DS4_CRASH_TRACE") != nullptr || std::getenv("DS4_BT") != nullptr) {
+        auto on_signal = [](int sig) {
+            const char* nm = ::strsignal(sig);
+            char head[160];
+            const int n = std::snprintf(head, sizeof head, "\nmaya-ds4: signal %d (%s), backtrace:\n", sig,
+                                        nm != nullptr ? nm : "?");
+            if (n > 0) { ssize_t w = ::write(2, head, (size_t) n); (void) w; }
+            void* fr[64];
+            const int k = ::backtrace(fr, 64);
+            ::backtrace_symbols_fd(fr, k, 2);
+            if (const char* p = std::getenv("DS4_TRACE_FILE")) {
+                const int fd = ::open(p, O_WRONLY | O_APPEND | O_CREAT, 0644);
+                if (fd >= 0) {
+                    if (n > 0) { ssize_t w = ::write(fd, head, (size_t) n); (void) w; }
+                    ::backtrace_symbols_fd(fr, k, fd);
+                    ::close(fd);
+                }
+            }
+            ::_exit(128 + sig);
+        };
+        for (int s : {SIGFPE, SIGSEGV, SIGBUS, SIGILL, SIGABRT}) std::signal(s, on_signal);
+    }
 #endif
 #if defined(__APPLE__)
     if (std::getenv("DS4_BT")) {   // a crash prints where it was (no debugger on the Mac box)
