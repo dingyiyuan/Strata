@@ -25,6 +25,8 @@ namespace strata::ds4 {
 struct Options {
     std::string pack;                 // <model>/maya-ds4
     int64_t max_context = 32768;
+    // --no-engram: run without the Engram term (its tensors stay in the pack, unread)
+    bool no_engram = false;
     std::vector<int> gpus;            // empty: every visible GPU
     // the same flag with a name instead of an index ("--gpus Arc"): the runtime's device table shifts whenever a card
     // drops out of it (an Arc that leaves the list moves the iGPU into index 0), so a name is the stable choice

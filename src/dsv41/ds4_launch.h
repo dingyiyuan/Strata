@@ -29,9 +29,25 @@ inline void* host_view(const void* p) { return const_cast<void*>(p); }
 
 // ds4_dbg("NAME"): the Mac engine's opt-in diagnostics (DS4_DBG_*, DS4_CPU_LOG, DS4_TLOG, ...).  On Metal it is an environment
 // lookup; everywhere else it is the constant false, so the CUDA and HIP engines carry none of those checks on their hot paths.
-#if defined(STRATA_METAL)
+// (cached per name: the first call does the lookup, a hot loop pays a small map find.  The CUDA / HIP engines used to
+//  compile the diagnostics out entirely, which is how "DS4_DBG_EMB=1 printed nothing" happens - and those prints are the
+//  only cheap way to see where a run's hidden state first goes bad.)
 #include <cstdlib>
-inline bool ds4_dbg(const char* name) { return std::getenv(name) != nullptr; }
-#else
-constexpr bool ds4_dbg(const char*) { return false; }
-#endif
+#include <mutex>
+#include <string>
+#include <unordered_map>
+inline bool ds4_dbg(const char* name) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, bool> cache;
+    {
+        const std::lock_guard<std::mutex> lk(mu);
+        const auto it = cache.find(name);
+        if (it != cache.end()) return it->second;
+    }
+    const bool on = std::getenv(name) != nullptr;
+    {
+        const std::lock_guard<std::mutex> lk(mu);
+        cache.emplace(name, on);
+    }
+    return on;
+}

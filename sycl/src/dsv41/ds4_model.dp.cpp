@@ -3353,6 +3353,16 @@ struct Model::Impl {
         std::fflush(stderr);
         if (!pk.load(o.pack, err)) return false;
         g.from(pk);
+        if (o.no_engram || g.eg_layers.empty()) {
+            // the reader indexes eg_fmt / the row cache by the layers ds4.txt names, while engram.bin says how many it
+            // holds: a pack whose ids are empty (or --no-engram) must make the two agree, or the batch setup reads past
+            // the end of eg_fmt (a SIGSEGV at load, 2026-11-25).
+            if (pk.eg_layers > 0)
+                ds4_trace("ds4: Engram off (%s): the pack carries %d Engram layers, they are not read\n",
+                          o.no_engram ? "--no-engram" : "engram_layer_ids is empty", pk.eg_layers);
+            g.eg_layers.clear();
+            pk.eg_layers = 0;
+        }
         // A pack of ggml experts never runs an EXL3 kernel: its scratch (8 MB of partials, 16 KiB of counters, 256 KiB of
         // h, 2 MB of up values) is allocated for nothing, and its counters' memset is one more device submission on a
         // driver where those are failing.  Ask the pack.
@@ -8528,7 +8538,8 @@ struct Model::Impl {
         const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
         const Tensor* tw = pk.get(P + "weight");
         const Tensor* ts = pk.get(P + "scale");
-        const int fmt = eg_fmt[(size_t) li];
+        // (no Engram layers - --no-engram, or a pack that names none - leaves eg_fmt empty: never index it then)
+        const int fmt = eg_fmt.empty() ? 0 : (int) eg_fmt[(size_t) std::min<size_t>((size_t) li, eg_fmt.size() - 1)];
         b.fmt = (uint8_t) fmt;
         const bool mx8 = fmt == 0;   // (a GGUF: the scales between the codes, one per 32)
         const bool q8 = fmt == 4;    // (a Q8_0 table: 34 bytes a 32 values, its scale inside, no scale region)
