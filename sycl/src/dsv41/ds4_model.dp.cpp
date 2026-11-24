@@ -14217,6 +14217,35 @@ struct Model::Impl {
                 const int e = h_idx[t * kPicks + i];
                 if (e < 0 || e >= l.n_exp) {
                     err = "router picked expert " + std::to_string(e) + " (layer " + std::to_string(l.il) + ", token " + std::to_string(t) + ", pick " + std::to_string(i) + ", of " + std::to_string(l.k_exp) + ")";
+                    // what the router saw: NaN logits mean the hidden state reaching this layer was already bad (an
+                    // attention / hyper-connection / Engram term), finite ones mean the gate's own weights or scale are
+                    {
+                        const int nq = std::min(1024, l.n_exp);
+                        std::vector<float> gl((size_t) 1024, 0.0f), hx((size_t) D, 0.0f);
+                        try { s->memcpy(gl.data(), d.glog + (size_t) t * 1024, (size_t) 1024 * 4).wait(); } catch (...) {}
+                        try { s->memcpy(hx.data(), d.x + (size_t) t * D, (size_t) D * 4).wait(); } catch (...) {}
+                        const auto stats = [](const std::vector<float>& v, int n, double& mean, double& mx, int& nan) {
+                            mean = mx = 0.0;
+                            nan = 0;
+                            for (int q = 0; q < n && q < (int) v.size(); ++q) {
+                                const float x = v[(size_t) q];
+                                if (std::isnan(x) || std::isinf(x)) { ++nan; continue; }
+                                mean += std::fabs((double) x);
+                                mx = std::max(mx, (double) std::fabs((double) x));
+                            }
+                            mean /= std::max(1, n - nan);
+                        };
+                        double gm = 0, gx = 0, xm = 0, xx = 0;
+                        int gn = 0, xn = 0;
+                        stats(gl, nq, gm, gx, gn);
+                        stats(hx, D, xm, xx, xn);
+                        std::fprintf(stderr, "ds4: [router] layer %d token %d: gate logits over %d experts: mean|.|=%.4g "
+                                             "absmax=%.4g non-finite=%d (first %.4g %.4g %.4g) | hidden x: mean|.|=%.4g "
+                                             "absmax=%.4g non-finite=%d | route_scale=%.4g gate_bias=%s\n",
+                                     l.il, t, nq, gm, gx, gn, gl[0], gl[1], gl[2], xm, xx, xn,
+                                     (double) g.route_scale, l.gate_bias != nullptr ? "yes" : "no");
+                        std::fflush(stderr);
+                    }
                     return false;
                 }
                 ++pr[e];
