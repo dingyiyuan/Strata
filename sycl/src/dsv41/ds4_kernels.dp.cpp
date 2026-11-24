@@ -2910,7 +2910,10 @@ __dpct_inline__ float q2k_value(const uint8_t *b, int e) {
                         .convert<float, sycl::rounding_mode::automatic>()[0];
     const float dmin = sycl::vec<sycl::half, 1>(sycl::bit_cast<sycl::half, unsigned short>(*(const uint16_t *) (b + 82)))
                            .convert<float, sycl::rounding_mode::automatic>()[0];
-    const int half = e / 128, loc = e % 128, g = loc / 64, r = loc % 64, j = r / 16, l = r % 16;
+    // the 128-value halves at 32-byte steps of qs, a 16-value group a scale byte: A (the group's values 0..15), B
+    // (16..31), then the next group - the order ggml's dequantize_row_q2_K writes (verified: max |diff| 0 on the
+    // Q2_K table's own rows against libggml)
+    const int half = e / 128, loc = e % 128, j = loc / 32, r = loc % 32, g = r / 16, l = r % 16;
     const uint8_t s = sc[(size_t) half * 8 + 2 * j + g];
     const uint8_t code = (uint8_t) (((q + (size_t) half * 32)[l + (g ? 16 : 0)] >> (2 * j)) & 3);
     return d * (float) (s & 0xF) * (float) code - dmin * (float) (s >> 4);

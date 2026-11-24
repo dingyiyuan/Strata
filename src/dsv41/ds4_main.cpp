@@ -1537,7 +1537,20 @@ int main(int argc, char** argv) {
         };
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
-            for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
+            // a token is an index or part of a device name: the index points at whatever the runtime lists at that slot,
+            // and a card that drops out of the list shifts every later one (a discrete run once landed on the iGPU)
+            std::string tok = val("--gpus");
+            size_t b = 0;
+            while (b <= tok.size()) {
+                size_t e = tok.find_first_of(", ", b);
+                if (e == std::string::npos) e = tok.size();
+                const std::string one = tok.substr(b, e - b);
+                if (!one.empty()) {
+                    if (one.find_first_not_of("0123456789") == std::string::npos) o.gpus.push_back(std::stoi(one));
+                    else o.gpu_names.push_back(one);
+                }
+                b = e + 1;
+            }
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
         else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }

@@ -26,6 +26,9 @@ struct Options {
     std::string pack;                 // <model>/maya-ds4
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
+    // the same flag with a name instead of an index ("--gpus Arc"): the runtime's device table shifts whenever a card
+    // drops out of it (an Arc that leaves the list moves the iGPU into index 0), so a name is the stable choice
+    std::vector<std::string> gpu_names;
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)

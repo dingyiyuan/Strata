@@ -56,6 +56,7 @@ extern "C" void ds4_busy_end();
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
+#include <cctype>
 #include <stdexcept>
 #include <execinfo.h>
 #include <sys/wait.h>
@@ -1044,9 +1045,43 @@ struct WinPlan {
 
 }  // namespace
 
+// An integrated GPU reports the host's RAM as its global memory while its allocation limit is a few GiB (this box's
+// UHD 770: 176.69 GiB next to 4095.99 MiB).  A discrete card reports its own VRAM with a limit of the same order (the
+// Arc Pro B70: 30.30 GiB and 31023 MiB).  Any budget computed from the former is fiction - it called a 30 GiB card
+// 39 GiB of headroom - so the selection refuses one unless DS4_ALLOW_UMA says the run really is on the iGPU.
+static bool dev_is_integrated(const sycl::device& d) {
+    size_t gm = 0, mx = 0;
+    bool uma = false;
+    try { gm = d.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+    try { mx = d.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
+    try { uma = d.get_info<sycl::info::device::host_unified_memory>(); } catch (...) {}
+    return uma || (mx > 0 && gm > (size_t) 8 * mx);
+}
+
+static std::string dev_name(const sycl::device& d) {
+    try { return d.get_info<sycl::info::device::name>(); } catch (...) {}
+    return "?";
+}
+
+static std::string lower_copy(std::string v) {
+    for (char& c : v) c = (char) std::tolower((unsigned char) c);
+    return v;
+}
+
 // ------------------------------------------------------------------ the run-time trace
 // A load's diagnostics have to survive a process that never exits (and a wrapper that buffers its log): every line goes
 // to stderr flushed, and to DS4_TRACE_FILE too when it is set.
+static FILE* ds4_trace_file() {
+    static FILE* f = []() -> FILE* {
+        const char* p = std::getenv("DS4_TRACE_FILE");
+        if (p == nullptr || *p == '\0') return nullptr;
+        FILE* g = std::fopen(p, "a");            // append: a run's lines accumulate, nothing is overwritten
+        if (g != nullptr) std::setvbuf(g, nullptr, _IOLBF, 0);
+        return g;
+    }();
+    return f;
+}
+
 static void ds4_trace(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -1055,14 +1090,25 @@ static void ds4_trace(const char* fmt, ...) {
     std::vfprintf(stderr, fmt, ap);
     va_end(ap);
     std::fflush(stderr);
-    if (const char* p = std::getenv("DS4_TRACE_FILE")) {
-        if (FILE* f = std::fopen(p, "a")) {
-            std::vfprintf(f, fmt, ap2);
-            std::fflush(f);
-            std::fclose(f);
-        }
+    if (FILE* f = ds4_trace_file()) {
+        std::vfprintf(f, fmt, ap2);
+        std::fflush(f);
     }
     va_end(ap2);
+}
+
+static int probe_ctx_refcount() {
+    try { return (int) dpct::get_in_order_queue().get_context().get_info<sycl::info::context::reference_count>(); }
+    catch (...) { return -1; }
+}
+
+// how many device resources this process holds: the load's own count of allocations and bytes, and the runtime's own
+// view of the context.  A device that dies at a suspiciously round number of allocations is a handle leak, not memory.
+static long long g_alloc_count = 0, g_alloc_bytes = 0;
+
+static int ctx_refcount() {
+    try { return (int) dpct::get_in_order_queue().get_context().get_info<sycl::info::context::reference_count>(); }
+    catch (...) { return -1; }
 }
 
 // ------------------------------------------------------------------ the allocation probe
@@ -1273,6 +1319,36 @@ static void probe_allocations() {
             }
             std::fprintf(stderr, "\n");
         }
+        std::fflush(stderr);
+    }
+    // DS4_ALLOC_CANARY=<n>: n x 4096-byte device buffers, kept alive, each zeroed - the fastest way to find out whether a
+    // load that dies at its 1317th allocation is out of handles (a leak) or out of memory (a budget), without a model.
+    if (const char* cn = std::getenv("DS4_ALLOC_CANARY")) {
+        const int n = std::atoi(cn);
+        std::fprintf(stderr, "probe: canary: %d x 4096 B device allocations, held\n", n);
+        std::fflush(stderr);
+        std::vector<void*> keep;
+        sycl::queue& cq = dpct::get_in_order_queue();
+        int i = 0;
+        for (; i < n; ++i) {
+            try {
+                void* p = sycl::malloc_device((size_t) 4096, cq);
+                if (p == nullptr) { std::fprintf(stderr, "probe: canary: malloc #%d returned null\n", i); break; }
+                cq.memset(p, 0, 4096).wait_and_throw();
+                keep.push_back(p);
+            } catch (std::exception& e) {
+                std::fprintf(stderr, "probe: canary FAILED at #%d: %s\n", i, e.what());
+                break;
+            }
+            if (i != 0 && i % 128 == 0) {
+                std::fprintf(stderr, "probe: canary %d ok (context refcount %d)\n", i, probe_ctx_refcount());
+                std::fflush(stderr);
+            }
+        }
+        std::fprintf(stderr, "probe: canary stopped at #%d, %zu held, %d MiB\n", i, keep.size(), (int) (keep.size() * 4096 >> 20));
+        std::fflush(stderr);
+        for (void* p : keep) { try { sycl::free(p, cq); } catch (...) {} }
+        std::fprintf(stderr, "probe: canary freed, done\n");
         std::fflush(stderr);
     }
     // the shared permutations, last and each in its own child
@@ -2290,7 +2366,9 @@ struct Model::Impl {
                 ds4_trace("ds4: [alloc #%d] %zu B zeroing attempt %d failed: %s\n", idx, b, attempt + 1, e.what());
             }
         }
-        err = "zeroing " + std::to_string(b) + " B failed three ways (memset, memset after a wait, DMA)";
+        err = "zeroing " + std::to_string(b) + " B failed three ways (memset, memset after a wait, DMA) after " +
+              std::to_string(g_alloc_count) + " allocations / " + std::to_string(g_alloc_bytes >> 20) + " MiB, context "
+              "refcount " + std::to_string(ctx_refcount());
         return false;
     }
 
@@ -2307,6 +2385,15 @@ struct Model::Impl {
         sycl::queue& aq = dpct::get_in_order_queue();
         const int idx = alloc_seq();
         void* const ra = __builtin_return_address(0);
+        {
+            const long long na = ++g_alloc_count;
+            g_alloc_bytes += (long long) b;
+            if (idx < 64 || ds4_trace_file() != nullptr || std::getenv("DS4_ALLOC_TRACE") != nullptr)
+                ds4_trace("ds4: [alloc #%d] %zu B @ %s\n", idx, b, alloc_caller(ra));
+            if (na % 256 == 0)
+                ds4_trace("ds4: [alloc-stats] %lld allocations, %.2f GB, context refcount %d\n", na,
+                          (double) g_alloc_bytes / 1e9, ctx_refcount());
+        }
         static bool said = false;   // once: the device the allocator sees, and what it may hand out
         // the allocation paths, in order: the queue's, the explicit (device, context) form, an aligned one, then the
         // shared pool (a warning: a shared buffer is slower, but a pack that runs beats one that stops at 1 MiB)
@@ -3184,9 +3271,58 @@ struct Model::Impl {
             err = "no CUDA device";
             return false;
         }
+        // The runtime's table, printed once: an index is only as stable as that list, and a card that drops out of it
+        // shifts every later device into the slot before it (an iGPU then answers to "--gpus 0").
+        {
+            std::string table;
+            for (int i = 0; i < ndev; ++i) {
+                sycl::device dv = dpct::get_device(i);
+                size_t gm = 0, mx = 0;
+                try { gm = dv.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+                try { mx = dv.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
+                char one[320];
+                std::snprintf(one, sizeof one, "%s[%d] %s (%.2f GiB, max alloc %.2f MiB%s)", i ? "; " : "", i,
+                              dev_name(dv).c_str(), (double) gm / 1073741824.0, (double) mx / 1048576.0,
+                              dev_is_integrated(dv) ? ", INTEGRATED" : "");
+                table += one;
+            }
+            ds4_trace("ds4: [devices] %s\n", table.c_str());
+        }
+        // a name beats an index: it survives the table shifting
         std::vector<int> ids = o.gpus;
+        for (const std::string& want : o.gpu_names) {
+            const std::string w = lower_copy(want);
+            int hit = -1, n_hit = 0;
+            for (int i = 0; i < ndev; ++i) {
+                if (lower_copy(dev_name(dpct::get_device(i))).find(w) != std::string::npos) {
+                    hit = i;
+                    ++n_hit;
+                }
+            }
+            if (n_hit == 0) {
+                err = "no device matches '--gpus " + want + "' (see the [devices] line for the names in this runtime)";
+                return false;
+            }
+            if (n_hit > 1) {
+                err = "'--gpus " + want + "' matches " + std::to_string(n_hit) + " devices; say more of the name";
+                return false;
+            }
+            if (std::find(ids.begin(), ids.end(), hit) == ids.end()) ids.push_back(hit);
+        }
         if (ids.empty())
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
+        for (int id : ids) {
+            const sycl::device dv = dpct::get_device(id);
+            if (!dev_is_integrated(dv) || std::getenv("DS4_ALLOW_UMA") != nullptr) continue;
+            size_t gm = 0, mx = 0;
+            try { gm = dv.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+            try { mx = dv.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
+            err = "device " + std::to_string(id) + " (" + dev_name(dv) + ") is an integrated GPU: it reports " +
+                  std::to_string(gm >> 20) + " MiB of *host* memory and an allocation limit of " + std::to_string(mx >> 20) +
+                  " MiB, so an expert budget from it would be fiction (a 39 GiB budget on a 30 GiB card). Pick the "
+                  "discrete card by name: --gpus <part of its name> (DS4_ALLOW_UMA=1 overrides this)";
+            return false;
+        }
         devs.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
@@ -6115,6 +6251,18 @@ struct Model::Impl {
                     dpct::get_current_device().get_memory_info(fr, tot)));
                 std::fprintf(stderr, "ds4: [budget] dev %d get_memory_info: free=%.2f GiB total=%.2f GiB\n",
                              (int) devs[(size_t) m].id, fr / 1073741824.0, tot / 1073741824.0);
+                {
+                    size_t mx = 0;
+                    try { mx = dpct::get_device(devs[(size_t) m].id).get_info<sycl::info::device::max_mem_alloc_size>(); }
+                    catch (...) {}
+                    if (mx != 0 && tot > mx) {
+                        std::fprintf(stderr, "ds4: [budget] dev %d reports %.2f GiB but may allocate at most %.2f MiB "
+                                             "at once: capping the free total to that\n",
+                                     (int) devs[(size_t) m].id, tot / 1073741824.0, mx / 1048576.0);
+                        tot = mx;
+                        fr = std::min<size_t>(fr, mx);
+                    }
+                }
                 fr = uma_free(devs[(size_t) m].id, fr);
                 std::fprintf(stderr, "ds4: [budget] after uma_free: fr=%.2f GiB, reserve=%lld MiB, vram_experts=%.3f -> budget=%.2f GiB\n",
                              fr / 1073741824.0, (long long) o.reserve_mib, (double) o.vram_experts,
