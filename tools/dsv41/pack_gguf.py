@@ -248,9 +248,13 @@ def geometry(kv: dict, vocab: int, names=()) -> dict:
         "index_n_heads": g("attention.indexer.head_count"),
         "index_head_dim": g("attention.indexer.key_length"),
         "index_topk": g("attention.indexer.top_k"),
-        "candidate_source_layer_id": g("attention.indexer.candidate_source_layer"),
-        "candidate_topk_blocks": g("attention.indexer.candidate_top_k_blocks"),
-        "candidate_block_size": g("attention.indexer.candidate_block_size"),
+        # A GGUF that does not declare the block-candidate indexer's geometry: the engine divides by candidate_block_size
+        # (a zero is a SIGFPE in the first forward), so the same 40-layer layout's values are written - the last KV source
+        # holds the candidate indexer, 2048 blocks of 8 positions (what DeepSeek-V4.1's own config says, and what the
+        # hybrid packs carry).  A pack with no KV sources at all gets none of them and the engine keeps the path off.
+        "candidate_source_layer_id": g("attention.indexer.candidate_source_layer") or (max(_kv) if _kv else None),
+        "candidate_topk_blocks": g("attention.indexer.candidate_top_k_blocks") or (2048 if _kv else None),
+        "candidate_block_size": g("attention.indexer.candidate_block_size") or (8 if _kv else None),
         "rope_scaling.original_max_position_embeddings": g("rope.scaling.original_context_length"),
         "rope_scaling.factor": g("rope.scaling.factor"),
         "rope_scaling.beta_fast": g("rope.scaling.yarn_beta_fast"),

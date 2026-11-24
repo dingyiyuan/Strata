@@ -599,6 +599,23 @@ struct Geo {
         ix_hd = (int) p.num("index_head_dim", 0), ix_topk = (int) p.num("index_topk", 0);
         cand_src = (int) p.num("candidate_source_layer_id", -1), cand_topk = (int) p.num("candidate_topk_blocks", 0);
         cand_blk = (int) p.num("candidate_block_size", 0);
+        // the block-candidate indexer needs all three: without candidate_block_size the first forward would divide by it
+        // (a SIGFPE at ds4_model.dp.cpp's restrict_ line), so a pack that leaves any of them out keeps the path off
+        if (cand_src < 0 || cand_topk <= 0 || cand_blk <= 0) {
+            if (cand_src >= 0 || cand_topk > 0 || cand_blk > 0)
+                std::fprintf(stderr, "ds4: candidate block path off (candidate_source_layer_id %d, topk_blocks %d, "
+                                     "block_size %d): the pack must carry all three\n", cand_src, cand_topk, cand_blk);
+            else
+                std::fprintf(stderr, "ds4: candidate block path off (the pack has no candidate_* keys)\n");
+            std::fflush(stderr);
+            cand_src = -1;
+            cand_topk = 0;
+            cand_blk = 0;
+        } else {
+            std::fprintf(stderr, "ds4: candidate block path: layer %d, %d blocks of %d positions\n", cand_src, cand_topk,
+                         cand_blk);
+            std::fflush(stderr);
+        }
         orig_ctx = (int) p.num("rope_scaling.original_max_position_embeddings", 0);
         eos = (int) p.num("eos_token_id", 1);
         eps = (float) p.num("rms_norm_eps", 1e-20), hc_eps = (float) p.num("hc_eps", 1e-6);
@@ -3663,7 +3680,7 @@ struct Model::Impl {
             l.ix_src = std::find(g.ix_src.begin(), g.ix_src.end(), il) != g.ix_src.end();
             l.owns_k = l.kv_src;
             l.cand_src = il == g.cand_src;
-            l.uses_cand = g.cand_src >= 0 && g.cand_src < il && l.ix_src;
+            l.uses_cand = g.cand_src >= 0 && g.cand_src < il && l.ix_src && g.cand_blk > 0 && g.cand_topk > 0;
             if (l.kv_src) {
                 Src s;
                 s.layer = il;
@@ -11071,7 +11088,8 @@ struct Model::Impl {
                         int* cd = c.cand + (size_t) a0 * cand_stride();
                         const float* iw = c.iw + (size_t) a0 * 64;
                         if (nlast <= 0) continue;
-                        if (l.uses_cand && (nlast + g.cand_blk - 1) / g.cand_blk > g.cand_topk) {
+                        if (l.uses_cand && g.cand_blk > 0 && g.cand_topk > 0 &&
+                            (nlast + g.cand_blk - 1) / g.cand_blk > g.cand_topk) {
                             Rows cl = lim;
                             cl.gen = 2;
                             index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
@@ -12878,7 +12896,7 @@ struct Model::Impl {
                 }
                 if (l.ix_src) {
                     for (int t = 0; t < T; ++t) wp.cand[il][t] = cur_cand_n[t];
-                    if (clen_max > 0 && l.cand_src)
+                    if (clen_max > 0 && l.cand_src && g.cand_blk > 0)
                         for (int t = 0; t < T; ++t) cur_cand_n[t] = std::min(g.cand_topk, (n[t] + g.cand_blk - 1) / g.cand_blk);
                     for (int t = 0; t < T; ++t) cur_topk_n[t] = k[t];
                 }
@@ -13741,8 +13759,9 @@ struct Model::Impl {
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
                     const long long ss = (long long) o.max_context + 64;
                     bool restrict_ = false;
-                    for (int t = 0; t < T; ++t)
-                        restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                    if (g.cand_blk > 0 && g.cand_topk > 0)
+                        for (int t = 0; t < T; ++t)
+                            restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
                     if (l.uses_cand && restrict_) {
                         Rows cl;   // the candidate positions of each query: its blocks x blk
                         int nmax = 0;
