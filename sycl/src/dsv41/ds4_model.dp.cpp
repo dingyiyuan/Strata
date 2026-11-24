@@ -3358,7 +3358,9 @@ struct Model::Impl {
                 try { gm = dv.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
                 try { mx = dv.get_info<sycl::info::device::max_mem_alloc_size>(); } catch (...) {}
                 char one[320];
-                std::snprintf(one, sizeof one, "%s[%d] %s (%.2f GiB, max alloc %.2f MiB%s)", i ? "; " : "", i,
+                const char* be = dv.get_backend() == sycl::backend::ext_oneapi_level_zero ? "level_zero"
+                                 : dv.get_backend() == sycl::backend::opencl ? "opencl" : "other";
+                std::snprintf(one, sizeof one, "%s[%d] %s %s (%.2f GiB, max alloc %.2f MiB%s)", i ? "; " : "", i, be,
                               dev_name(dv).c_str(), (double) gm / 1073741824.0, (double) mx / 1048576.0,
                               dev_is_integrated(dv) ? ", INTEGRATED" : "");
                 table += one;

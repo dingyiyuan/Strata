@@ -729,9 +729,30 @@ inline std::string name_of(const sycl::device &d) {
   try { return d.get_info<sycl::info::device::name>(); } catch (...) {}
   return std::string();
 }
+/// The filter is "name" or "backend:name": the same card can appear once per backend (this box lists the Arc twice,
+/// once over level_zero and once over opencl), and an opencl device answers a USM device allocation with
+/// OUT_OF_RESOURCES - so the level_zero copy is the only usable one, and the others are dropped.
+inline bool level_zero(const sycl::device &d) {
+  return d.get_backend() == sycl::backend::ext_oneapi_level_zero;
+}
 inline bool keep(const sycl::device &d, const std::string &want) {
-  if (want.empty()) return true;
-  return lower(name_of(d)).find(want) != std::string::npos;
+  std::string backend, name;
+  const size_t c = want.find(':');
+  if (c != std::string::npos) {
+    backend = want.substr(0, c);
+    name = want.substr(c + 1);
+  } else {
+    name = want;
+  }
+  if (!name.empty() && lower(name_of(d)).find(name) == std::string::npos) return false;
+  if (!backend.empty()) {
+    const std::string b = lower(std::string(d.get_backend() == sycl::backend::ext_oneapi_level_zero ? "level_zero"
+                                            : d.get_backend() == sycl::backend::opencl ? "opencl" : "other"));
+    if (b != backend) return false;
+  }
+  // a GPU that is not on level_zero cannot serve USM device memory on this runtime: drop the opencl duplicates
+  if (d.is_gpu() && !level_zero(d)) return false;
+  return true;
 }
 inline bool integrated(const sycl::device &d) {
   try { if (d.get_info<sycl::info::device::host_unified_memory>()) return true; } catch (...) {}
