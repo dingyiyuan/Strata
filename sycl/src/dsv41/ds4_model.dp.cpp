@@ -1104,7 +1104,10 @@ static int probe_ctx_refcount() {
 
 // how many device resources this process holds: the load's own count of allocations and bytes, and the runtime's own
 // view of the context.  A device that dies at a suspiciously round number of allocations is a handle leak, not memory.
-static long long g_alloc_count = 0, g_alloc_bytes = 0;
+static long long g_alloc_count = 0, g_alloc_bytes = 0, g_max_alloc = 0;
+// what the next allocation is for: the dense loaders set this to the tensor's name, so "[alloc #N] ... for <tensor>"
+// names the structure instead of leaving a size and a caller offset
+static thread_local std::string g_cur_tensor;
 
 static int ctx_refcount() {
     try { return (int) dpct::get_in_order_queue().get_context().get_info<sycl::info::context::reference_count>(); }
@@ -1319,6 +1322,74 @@ static void probe_allocations() {
             }
             std::fprintf(stderr, "\n");
         }
+        std::fflush(stderr);
+    }
+    // DS4_ALLOC_REPRO=1: the shape the dense load died on, without the model - fill the device with 4 MiB chunks to
+    // ~7.9 GiB, ask for one 518 MB buffer, then one 20480-byte buffer and zero it.  DS4_ALLOC_FILL_MB / DS4_ALLOC_BIG /
+    // DS4_ALLOC_TAIL set the three numbers by hand.  Each step prints what the runtime says and what the device reports.
+    if (std::getenv("DS4_ALLOC_REPRO") != nullptr || std::getenv("DS4_ALLOC_FILL_MB") != nullptr ||
+        std::getenv("DS4_ALLOC_BIG") != nullptr || std::getenv("DS4_ALLOC_TAIL") != nullptr) {
+        const long long fill_mb = std::getenv("DS4_ALLOC_FILL_MB") ? std::atoll(std::getenv("DS4_ALLOC_FILL_MB")) : 7957;
+        const long long big = std::getenv("DS4_ALLOC_BIG") ? std::atoll(std::getenv("DS4_ALLOC_BIG")) : 542976000;
+        const long long tail = std::getenv("DS4_ALLOC_TAIL") ? std::atoll(std::getenv("DS4_ALLOC_TAIL")) : 20480;
+        sycl::queue& cq = dpct::get_in_order_queue();
+        std::vector<void*> keep;
+        const auto mem = [](const char* who) {
+            size_t fr = 0, tot = 0;
+            try { dpct::get_current_device().get_memory_info(fr, tot); } catch (...) {}
+            std::fprintf(stderr, "probe: [repro] %-22s free %.2f GiB of %.2f GiB, ctx refcount %d\n", who,
+                         (double) fr / 1073741824.0, (double) tot / 1073741824.0, probe_ctx_refcount());
+            std::fflush(stderr);
+        };
+        mem("start");
+        const size_t chunk = (size_t) 4 << 20;
+        long long got = 0;
+        int ok_chunks = 0;
+        for (; got + (long long) chunk <= fill_mb << 20; got += (long long) chunk, ++ok_chunks) {
+            try {
+                void* p = sycl::malloc_device(chunk, cq);
+                if (p == nullptr) { std::fprintf(stderr, "probe: [repro] fill: null at %d chunks\n", ok_chunks); break; }
+                cq.memset(p, 0, chunk).wait_and_throw();
+                keep.push_back(p);
+            } catch (std::exception& e) {
+                std::fprintf(stderr, "probe: [repro] fill FAILED at chunk %d (%.2f GiB): %s\n", ok_chunks,
+                             (double) got / 1073741824.0, e.what());
+                break;
+            }
+        }
+        std::fprintf(stderr, "probe: [repro] filled %d chunks, %.2f GiB\n", ok_chunks, (double) got / 1073741824.0);
+        std::fflush(stderr);
+        mem("after the fill");
+        if (big > 0) {
+            try {
+                void* p = sycl::malloc_device((size_t) big, cq);
+                if (p == nullptr) {
+                    std::fprintf(stderr, "probe: [repro] big %lld B: null\n", big);
+                } else {
+                    cq.memset(p, 0, (size_t) big).wait_and_throw();
+                    keep.push_back(p);
+                    std::fprintf(stderr, "probe: [repro] big %lld B ok\n", big);
+                }
+            } catch (std::exception& e) { std::fprintf(stderr, "probe: [repro] big %lld B FAILED: %s\n", big, e.what()); }
+            std::fflush(stderr);
+            mem("after the big one");
+        }
+        if (tail > 0) {
+            try {
+                void* p = sycl::malloc_device((size_t) tail, cq);
+                if (p == nullptr) {
+                    std::fprintf(stderr, "probe: [repro] tail %lld B: null\n", tail);
+                } else {
+                    cq.memset(p, 0, (size_t) tail).wait_and_throw();
+                    keep.push_back(p);
+                    std::fprintf(stderr, "probe: [repro] tail %lld B ok\n", tail);
+                }
+            } catch (std::exception& e) { std::fprintf(stderr, "probe: [repro] tail %lld B FAILED: %s\n", tail, e.what()); }
+            std::fflush(stderr);
+            mem("after the tail");
+        }
+        for (void* p : keep) { try { sycl::free(p, cq); } catch (...) {} }
+        std::fprintf(stderr, "probe: [repro] freed, done\n");
         std::fflush(stderr);
     }
     // DS4_ALLOC_CANARY=<n>: n x 4096-byte device buffers, kept alive, each zeroed - the fastest way to find out whether a
@@ -2388,11 +2459,13 @@ struct Model::Impl {
         {
             const long long na = ++g_alloc_count;
             g_alloc_bytes += (long long) b;
+            if ((long long) b > g_max_alloc) g_max_alloc = (long long) b;
             if (idx < 64 || ds4_trace_file() != nullptr || std::getenv("DS4_ALLOC_TRACE") != nullptr)
-                ds4_trace("ds4: [alloc #%d] %zu B @ %s\n", idx, b, alloc_caller(ra));
+                ds4_trace("ds4: [alloc #%d] %zu B @ %s%s%s\n", idx, b, alloc_caller(ra),
+                          g_cur_tensor.empty() ? "" : " for ", g_cur_tensor.c_str());
             if (na % 256 == 0)
-                ds4_trace("ds4: [alloc-stats] %lld allocations, %.2f GB, context refcount %d\n", na,
-                          (double) g_alloc_bytes / 1e9, ctx_refcount());
+                ds4_trace("ds4: [alloc-stats] %lld allocations, %.2f GB, biggest %.1f MB, context refcount %d\n", na,
+                          (double) g_alloc_bytes / 1e9, (double) g_max_alloc / 1e6, ctx_refcount());
         }
         static bool said = false;   // once: the device the allocator sees, and what it may hand out
         // the allocation paths, in order: the queue's, the explicit (device, context) form, an aligned one, then the
@@ -2571,6 +2644,7 @@ struct Model::Impl {
     bool mat_gg(Dev &d, const std::string &pre, const Tensor &t, int ggt,
                 x3::Mat &m, std::string &err, size_t *acct, int part, int np,
                 bool cols) try {
+        g_cur_tensor = pre;   // (what the allocation trace calls this buffer)
         if (t.shape.size() != 2 || t.shape[1] % 256 != 0) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix of whole blocks";
             return false;
@@ -2634,6 +2708,7 @@ struct Model::Impl {
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
                   int np, bool cols) {
+        g_cur_tensor = pre;   // (what the allocation trace calls this buffer)
         const bool q8 = t.dtype == "Q8_0";
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
@@ -2808,6 +2883,7 @@ struct Model::Impl {
     // a float tensor (F32 / F16 / BF16) as F32 on the device
     bool f32(Dev &d, const std::string &name, float *&p, std::string &err,
              size_t *acct, size_t want = 0) try {
+        g_cur_tensor = name;   // (what the allocation trace calls this buffer)
         const Tensor* t = pk.get(name);
         if (t == nullptr) {
             err = name + ": not in the pack";
@@ -2863,6 +2939,7 @@ struct Model::Impl {
     }
     bool f16raw(Dev &d, const std::string &name, uint16_t *&p, std::string &err,
                 size_t *acct) try {
+        g_cur_tensor = name;   // (what the allocation trace calls this buffer)
         const Tensor* t = pk.get(name);
         if (t != nullptr && (t->dtype == "F32" || t->dtype == "BF16" || t->dtype == "Q8_0")) {   // (a GGUF's)
             const size_t n = t->dtype == "Q8_0" ? t->bytes / gg::kQ8Bytes * 32 : t->bytes / (t->dtype == "F32" ? 4 : 2);
