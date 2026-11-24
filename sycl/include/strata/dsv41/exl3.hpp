@@ -84,6 +84,13 @@ int mv_cols(const Mat& m);
 /// graph capture; the first use does it otherwise).
 bool prepare(cudaStream_t s);
 
+/// A pack whose experts are all ggml types (i-quant / K-quant / MXFP4) needs no EXL3 scratch at all: 8 MB of partials,
+/// 64 KiB of counters, 256 KiB of h and 2 MB of up values that only the trellis kernels ever touch.  A caller that has
+/// looked at the pack sets this before prepare(); false makes prepare() a no-op and scratch() a null (a trellis kernel,
+/// which such a pack never launches, would answer its own error instead of allocating).
+void set_scratch_needed(bool needed);
+bool scratch_needed();
+
 /// One routed expert's blob: three parts (gate, up, down) at byte offsets from the blob base, each holding the FP16
 /// suh, the FP16 svh and the trellis of that matrix.
 struct ExpertLayout {

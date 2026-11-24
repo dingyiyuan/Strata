@@ -55,6 +55,7 @@ extern "C" void ds4_busy_end();
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <stdexcept>
 #include <execinfo.h>
 #include <sys/wait.h>
@@ -1042,6 +1043,27 @@ struct WinPlan {
 };
 
 }  // namespace
+
+// ------------------------------------------------------------------ the run-time trace
+// A load's diagnostics have to survive a process that never exits (and a wrapper that buffers its log): every line goes
+// to stderr flushed, and to DS4_TRACE_FILE too when it is set.
+static void ds4_trace(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fflush(stderr);
+    if (const char* p = std::getenv("DS4_TRACE_FILE")) {
+        if (FILE* f = std::fopen(p, "a")) {
+            std::vfprintf(f, fmt, ap2);
+            std::fflush(f);
+            std::fclose(f);
+        }
+    }
+    va_end(ap2);
+}
 
 // ------------------------------------------------------------------ the allocation probe
 // DS4_DALLOC_PROBE=1 prints what the runtime really offers and exits (no pack, no model):
@@ -2261,11 +2283,11 @@ struct Model::Impl {
                         aq.memcpy((uint8_t*) v + off, zeros, std::min(chunk, b - off)).wait_and_throw();
                 }
                 if (attempt > 0)
-                    std::fprintf(stderr, "ds4: [alloc #%d] zeroed %zu B on attempt %d (%s)\n", idx, b, attempt + 1,
+                    ds4_trace("ds4: [alloc #%d] zeroed %zu B on attempt %d (%s)\n", idx, b, attempt + 1,
                                  attempt == 1 ? "after a 200 ms wait" : "by DMA from a zeroed host page");
                 return true;
             } catch (std::exception& e) {
-                std::fprintf(stderr, "ds4: [alloc #%d] %zu B zeroing attempt %d failed: %s\n", idx, b, attempt + 1, e.what());
+                ds4_trace("ds4: [alloc #%d] %zu B zeroing attempt %d failed: %s\n", idx, b, attempt + 1, e.what());
             }
         }
         err = "zeroing " + std::to_string(b) + " B failed three ways (memset, memset after a wait, DMA)";
@@ -2297,7 +2319,7 @@ struct Model::Impl {
                 how = "malloc_host";
                 v = sycl::malloc_host(b, aq);
                 if (v != nullptr)
-                    std::fprintf(stderr, "ds4: [alloc] %zu B came from the HOST pool (no device allocation on '%s')\n",
+                    ds4_trace("ds4: [alloc] %zu B came from the HOST pool (no device allocation on '%s')\n",
                                  b, aq.get_device().get_info<sycl::info::device::name>().c_str());
             }
         } catch (std::exception& e) {
@@ -2313,7 +2335,7 @@ struct Model::Impl {
         // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
         // does not order against - a zeroing still queued there could wipe the weights just copied
         if (!zero_device(d, v, b, idx, err)) {
-            std::fprintf(stderr, "ds4: [alloc #%d] %zu B came from %s (%p), zeroing failed: %s\n", idx, b, how, v, err.c_str());
+            ds4_trace("ds4: [alloc #%d] %zu B came from %s (%p), zeroing failed: %s\n", idx, b, how, v, err.c_str());
             sycl::free(v, aq);
             return false;
         }
@@ -2380,11 +2402,11 @@ struct Model::Impl {
         // created its contexts - and a host allocation is what these buffers need anyway (the host writes them, the
         // device reads them; the engine's pinned tables are allocated the same way).
         try { v = sycl::malloc_host(b, dpct::get_in_order_queue()); } catch (std::exception& e) {
-            std::fprintf(stderr, "ds4: [alloc] host %zu MiB failed: %s\n", b >> 20, e.what());
+            ds4_trace("ds4: [alloc] host %zu MiB failed: %s\n", b >> 20, e.what());
             v = nullptr;
         }
         if (v == nullptr) {
-            std::fprintf(stderr, "ds4: [alloc] %zu MiB falling back to the USM SHARED pool (the host pool refused)\n", b >> 20);
+            ds4_trace("ds4: [alloc] %zu MiB falling back to the USM SHARED pool (the host pool refused)\n", b >> 20);
             try { v = sycl::malloc_shared(b, dpct::get_in_order_queue()); } catch (std::exception& e) {
                 std::fprintf(stderr, "ds4: [alloc] shared %zu MiB failed: %s\n", b >> 20, e.what());
                 v = nullptr;
@@ -3127,6 +3149,23 @@ struct Model::Impl {
         std::fflush(stderr);
         if (!pk.load(o.pack, err)) return false;
         g.from(pk);
+        // A pack of ggml experts never runs an EXL3 kernel: its scratch (8 MB of partials, 16 KiB of counters, 256 KiB of
+        // h, 2 MB of up values) is allocated for nothing, and its counters' memset is one more device submission on a
+        // driver where those are failing.  Ask the pack.
+        {
+            bool any_trellis = false;
+            for (const auto& kv : pk.t) {
+                const std::string& n = kv.first;
+                if (n.find(".trellis") != std::string::npos || n.find(".suh") != std::string::npos ||
+                    n.find(".svh") != std::string::npos) {
+                    any_trellis = true;
+                    break;
+                }
+            }
+            x3::set_scratch_needed(any_trellis);
+            ds4_trace("ds4: [exl3] pack has %s trellis tensor -> EXL3 scratch %s\n", any_trellis ? "a" : "no",
+                      any_trellis ? "on" : "off");
+        }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
@@ -3165,10 +3204,12 @@ struct Model::Impl {
                 d.st = dpct::get_current_device().create_queue(true)));
             CK(DPCT_CHECK_ERROR(d.ev = new sycl::event()));
             CK(DPCT_CHECK_ERROR(d.ev2 = new sycl::event()));
+            ds4_trace("ds4: [dev %d] x3::prepare ...\n", d.id);
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
+            ds4_trace("ds4: [dev %d] device preparation done\n", d.id);
             /*
             DPCT1106:297: 'cudaMemGetInfo' was migrated with the Intel
             extensions for device information which may not be supported by all

@@ -2012,6 +2012,20 @@ Scratch *scratch(dpct::queue_ptr s) try {
         std::fprintf(stderr, "exl3: scratch for a stream first seen inside a graph capture (call exl3::prepare)\n");
         return nullptr;
     }
+    if (!scratch_needed()) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "exl3: no trellis tensor in this pack - the scratch (%.1f MB) is not allocated\n",
+                         (double) (kPartFloats + kCounters / 4 + kHFloats + kUFloats) * 4 / 1048576.0);
+            std::fflush(stderr);
+        }
+        return nullptr;
+    }
+    std::fprintf(stderr, "exl3: allocating the scratch (part %zu floats, counters %zu, h %zu, up %zu = %.1f MB)\n",
+                 kPartFloats, kCounters, kHFloats, kUFloats,
+                 (double) (kPartFloats + kCounters / 4 + kHFloats + kUFloats) * 4 / 1048576.0);
+    std::fflush(stderr);
     Scratch sc;
     if (DPCT_CHECK_ERROR(sc.part = sycl::malloc_device<float>(
                              kPartFloats, dpct::get_in_order_queue())) != 0 ||
@@ -2181,8 +2195,14 @@ int launch_errors() {
 #endif
 }
 
+static std::atomic<bool> g_scratch_needed{true};
+
+void set_scratch_needed(bool needed) { g_scratch_needed.store(needed, std::memory_order_relaxed); }
+bool scratch_needed() { return g_scratch_needed.load(std::memory_order_relaxed); }
+
 bool prepare(dpct::queue_ptr s) {
     EXL3_LEGACY(prepare(s));
+    if (!scratch_needed()) return true;      // (a pack of ggml experts never runs the trellis kernels)
     return scratch(s) != nullptr;
 }
 
