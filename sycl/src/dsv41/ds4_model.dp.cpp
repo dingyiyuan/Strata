@@ -4216,7 +4216,10 @@ struct Model::Impl {
             }
 #endif
             eg_io.start(paths, nth, eg_direct);
-            for (int li = 0; li < pk.eg_layers; ++li) {
+            // (pk.eg_layers counts what engram.bin holds, g.eg_layers what the pack says to read: they agree unless the
+            //  pack's engram_layer_ids is empty or --no-engram turned them off, and indexing past that is the SIGSEGV a
+            //  no-engram A/B hit at load)
+            for (int li = 0; li < pk.eg_layers && (size_t) li < g.eg_layers.size(); ++li) {
                 eg_win.emplace_back(new EgBatch());
                 const std::string id = std::to_string(g.eg_layers[(size_t) li]);
                 const Tensor* tw = pk.get("layers." + id + ".engram.embed.weight");
