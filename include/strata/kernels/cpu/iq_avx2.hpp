@@ -52,6 +52,10 @@ void q8k_quant_avx2(const float* x, void* y, int64_t n);
 /// IQ4_NL is a 32-value-block format, so this does not go through iq256_rows (QK_K blocks, Q8_K acts).
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                         float* const* out, int r0, int r1);
+/// STRATA_CPU_IQ_OWN1: one-token rows for IQ2_XXS (16) / IQ2_XS (17) / IQ1_M (29) on AVX2 CPUs without AVX-512; the same sums
+/// in the same order as ggml-cpu's dot, bit for bit (the caller checks it once per type).
+bool iq_own1_supported(int ggml_type) noexcept;
+void iq_own1_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1);
 /// The same in a given variant (only the kIq256Vnni bit matters here).
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1);

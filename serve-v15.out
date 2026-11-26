@@ -1,0 +1,10 @@
+model unloaded; the first request loads it ...
+[strata] this pack's chat template spells the tool-call block differently from the V4.1 model's; using the V4.1 template so tool calls come back as real calls
+[strata] slot save/restore on: /data/models/dsv41-iq2xxs-pack-real/slots (session files are kept until deleted: about 1.2 GB per 63K-token conversation; restore only files this server wrote)
+[strata] the model unloads after 3600.0 s without requests
+ready: http://127.0.0.1:8160/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 393216 tokens, API key required)
+       open http://127.0.0.1:8160/ in a browser to chat; close this window to stop the model
+       from other devices: http://192.168.2.42:8160/   (API: http://192.168.2.42:8160/v1)
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

@@ -11,6 +11,7 @@
 //
 // A random legal Q5_K matrix and a random activation: the device's y against the same dot in double from ggml's
 // to_float of those bytes and the host's q8 rounding.
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,7 +22,8 @@
 #include <vector>
 
 #include "ggml.h"                       // ggml_get_type_traits(Q5_K)->to_float: ggml's decode of the same blocks
-#include "ds4_iq.dp.hpp"                // [port] the migrated header (no cuda_runtime.h)
+#include "ds4_iq.dp.hpp"
+#include "ds4_gguf.dp.hpp"   // [bench] gg::mv: the Q8_0 dense matvec (attention, shared experts)                // [port] the migrated header (no cuda_runtime.h)
 #include "strata/dsv41/hip_or_cuda.h"   // [port] HIP names on the SYCL runtime
 
 namespace iq = strata::ds4::gguf::iq;
@@ -47,6 +49,9 @@ static int block_bytes(enum ggml_type t) {
 int main(int argc, char** argv) {
     enum ggml_type type = GGML_TYPE_Q5_K;
     int k = 5120, n = 64;
+    int bench = 0;   // --bench N: N timed repeats of the same job, then the GB/s it read
+    static constexpr double MV_PLAIN_US = 13.5;   // 空 kernel 单独发射的实测值（见 --submit 模式）
+    int bwmib = 0;   // --bw N: a device-to-device copy of N MiB, printed as GB/s moved (read + write)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--type" && i + 1 < argc) {
@@ -56,7 +61,100 @@ int main(int argc, char** argv) {
             k = std::atoi(argv[++i]);
         } else if (a == "--n" && i + 1 < argc) {
             n = std::atoi(argv[++i]);
+        } else if (a == "--bench" && i + 1 < argc) {
+            bench = std::atoi(argv[++i]);
+        } else if (a == "--bw" && i + 1 < argc) {
+            bwmib = std::atoi(argv[++i]);
         }
+    }
+#if __has_include(<sycl/ext/oneapi/experimental/graph.hpp>)
+    if (std::getenv("MV_GRAPH") != nullptr) {   // [bench] 能不能用 SYCL Graph 吃掉发射开销
+        sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order());
+        const int nk = std::getenv("MV_GK") ? std::atoi(std::getenv("MV_GK")) : 10;   // 图里放几个 kernel
+        const int reps = std::getenv("MV_REPS") ? std::atoi(std::getenv("MV_REPS")) : 50;
+        int* a = sycl::malloc_device<int>(1, q);
+        int* b = sycl::malloc_device<int>(1, q);
+        q.single_task([=]() { *a = 1; }).wait();
+        sycl::ext::oneapi::experimental::command_graph g{q.get_context(), q.get_device()};
+        g.begin_recording(q);
+        for (int i = 0; i < nk; ++i) q.single_task([=]() { *b = *a + i; });
+        g.end_recording();
+        sycl::ext::oneapi::experimental::command_graph exec = g.finalize();
+        q.ext_oneapi_graph(exec).wait();   // 暖机
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) q.ext_oneapi_graph(exec);
+        q.wait();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+        std::printf("SYCL graph: %d kernels a graph | %.1f us a replay | %.1f us a kernel | %.1f us a plain launch a kernel\n",
+                    nk, us, us / nk, MV_PLAIN_US);
+        sycl::free(a, q);
+        sycl::free(b, q);
+        return 0;
+    }
+#endif
+    if (std::getenv("MV_SUBMIT") != nullptr) {   // [bench] 纯发射开销：空 kernel 连续发 N 次
+        const int reps = std::getenv("MV_REPS") ? std::atoi(std::getenv("MV_REPS")) : 100;
+        sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order());
+        int* pdev = sycl::malloc_device<int>(1, q);
+        q.single_task([=]() { *pdev = 1; }).wait();   // 暖机
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) q.single_task([=]() { *pdev = r; });
+        q.wait();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+        std::printf("empty kernel submit: %.1f us a launch (%d launches, in-order queue)\n", us, reps);
+        sycl::free(pdev, q);
+        return 0;
+    }
+    if (std::getenv("MV_GG") != nullptr) {   // [bench] Q8_0 through gg::mv, the dense path's own kernel
+        const int kk = k, nn = n;
+        const size_t rb = (size_t) (kk / 32) * 34;
+        void* dw = nullptr; void* dx = nullptr; void* dy = nullptr;
+        if (hipMalloc(&dw, (size_t) nn * rb) != 0 || hipMalloc(&dx, (size_t) kk * 4) != 0 ||
+            hipMalloc(&dy, (size_t) nn * 4) != 0) { std::printf("alloc failed\n"); return 2; }
+        std::vector<uint8_t> w((size_t) nn * rb, 0x11);
+        hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice);
+        std::vector<float> x((size_t) kk, 0.5f);
+        hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice);
+        strata::dsv41k::exl3::Mat m{};
+        m.k = kk; m.n = nn; m.fmt = strata::ds4::gguf::kFmtQ8_0; m.raw = dw;
+        strata::dsv41k::exl3::MvJob j{};
+        j.m = &m; j.xf = (const float*) dx; j.y = (float*) dy; j.ncol = 1; j.y_cs = (size_t) 1;
+        const int reps = std::getenv("MV_REPS") ? std::atoi(std::getenv("MV_REPS")) : 5;
+        const int njobs = std::getenv("MV_JOBS") ? std::atoi(std::getenv("MV_JOBS")) : 1;   // n jobs in ONE call
+        const int ncalls = std::getenv("MV_NCALL") ? std::atoi(std::getenv("MV_NCALL")) : 1; // n calls a rep
+        if (njobs < 1 || njobs > 8 || ncalls < 1) { std::printf("bad MV_JOBS/MV_NCALL\n"); return 2; }
+        void* dy2 = nullptr;
+        if (njobs > 1 && hipMalloc(&dy2, (size_t) nn * 4 * 8) != 0) { std::printf("alloc failed\n"); return 2; }
+        strata::dsv41k::exl3::MvJob js[8]{};
+        for (int t = 0; t < njobs; ++t) {
+            js[t] = j;
+            js[t].y = (float*) ((char*) (njobs > 1 ? dy2 : dy) + (size_t) t * nn * 4);
+        }
+        if (!strata::ds4::gguf::mv(js, njobs, nullptr)) { std::printf("gg::mv refused the job\n"); return 2; }
+        if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r)
+            for (int c = 0; c < ncalls; ++c)
+                if (!strata::ds4::gguf::mv(js, njobs, nullptr)) { std::printf("gg::mv refused\n"); return 2; }
+        if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps / ncalls;
+        std::printf("Q8_0 dense mv (gg) bench: k %d n %d jobs %d calls %d | %.3f ms a call | %.1f GB/s read\n", kk, nn,
+                    njobs, ncalls, ms, (double) njobs * (double) nn * (double) rb / (ms * 1e6));
+        hipFree(dw); hipFree(dx); hipFree(dy); if (dy2 != nullptr) hipFree(dy2);
+        return 0;
+    }
+    if (bwmib > 0) {   // VRAM 带宽标定：设备内拷贝 N MiB，读+写都算
+        const size_t bytes = (size_t) bwmib << 20;
+        void *a = nullptr, *bc = nullptr;
+        if (hipMalloc(&a, bytes) != 0 || hipMalloc(&bc, bytes) != 0) { std::printf("alloc failed\n"); return 2; }
+        hipMemcpy(a, a, bytes, 3);   // device to device
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 5; ++r) hipMemcpy(bc, a, bytes, 3);   // 3 = device to device (the shim names only H2D and D2H)
+        if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
+        std::printf("device copy %d MiB: %.3f ms | %.1f GB/s moved (read+write)\n", bwmib, ms, 2.0 * (double) bytes / (ms * 1e6));
+        hipFree(a); hipFree(bc);
+        return 0;
     }
     const auto* tr = ggml_get_type_traits(type);
     if (tr == nullptr || tr->to_float == nullptr) { std::printf("no ggml decoder for type %d\n", (int) type); return 2; }
@@ -138,6 +236,22 @@ int main(int argc, char** argv) {
     job.ycs = (size_t) 1;
     if (!iq::mv(&job, 1, nullptr)) { std::printf("iq::mv refused the job\n"); return 2; }
     if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+    if (bench > 0) {   // 只要吞吐：同一个 job 重复 N 次
+        const double bytes = (double) n * (double) rb;
+        for (int w = 0; w < 3; ++w) {   // 预热
+            if (!iq::mv(&job, 1, nullptr)) { std::printf("iq::mv refused the job\n"); return 2; }
+            if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < bench; ++r)
+            if (!iq::mv(&job, 1, nullptr)) { std::printf("iq::mv refused the job\n"); return 2; }
+        if (hipDeviceSynchronize() != 0) { std::printf("device failed\n"); return 2; }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / bench;
+        std::printf("%s dense mv bench: k %d n %d | %.3f ms a call | %.1f GB/s read | %.2f TB/s at 4 bytes out\n",
+                    tr->type_name, k, n, ms, bytes / (ms * 1e6), (double) n * 4.0 / (ms * 1e6) / 1e3);
+        hipFree(dw); hipFree(dxq); hipFree(dxd); hipFree(dy);
+        return 0;
+    }
     std::vector<float> y((size_t) n);
     hipMemcpy(y.data(), dy, (size_t) n * 4, hipMemcpyDeviceToHost);
 

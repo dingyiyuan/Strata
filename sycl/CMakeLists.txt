@@ -607,7 +607,10 @@ if(STRATA_SYCL_DSV41)
   # the DENSE matvec (iq::mv): the shared expert, the head, the hc projections.  iq_expert_test cannot reach the K-quants
   # ("gate_up refused"), and layer 27's Q5_K shared expert is where the port's first light lost its numbers.
   strata_resolve(_ds4_mv src/dsv41/ds4_iq.cu src/dsv41/ds4_tq.cu)
-  add_executable(ds4_dense_mv_test ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/dense_mv_test.cpp ${_ds4_mv})
+  # [bench] ds4_gguf.cu too: the Q8_0 dense matvec (gg::mv) is the attention path's own kernel, and the head's Q6_K is
+  # not where a token's dense bytes go - measuring the Q8_0 one needs this file in the same binary
+  strata_resolve(_ds4_mvgg src/dsv41/ds4_gguf.cu)
+  add_executable(ds4_dense_mv_test ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/dense_mv_test.cpp ${_ds4_mv} ${_ds4_mvgg})
   target_include_directories(ds4_dense_mv_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
     ${STRATA_ROOT}/src/dsv41 ${STRATA_ROOT}/third_party/ggml)

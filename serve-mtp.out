@@ -1,0 +1,68 @@
+model unloaded; the first request loads it ...
+[strata] this pack's chat template spells the tool-call block differently from the V4.1 model's; using the V4.1 template so tool calls come back as real calls
+[strata] slot save/restore on: /data/models/dsv41-iq2xxs-pack-mtp/slots (session files are kept until deleted: about 1.2 GB per 63K-token conversation; restore only files this server wrote)
+[strata] the model unloads after 3600.0 s without requests
+ready: http://127.0.0.1:8160/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 262144 tokens, API key required)
+       open http://127.0.0.1:8160/ in a browser to chat; close this window to stop the model
+       from other devices: http://192.168.2.42:8160/   (API: http://192.168.2.42:8160/v1)
+[strata] loading the model again (it was unloaded) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] still starting (20 s) - please wait ...
+[strata] still starting (40 s) - please wait ...
+[strata] still starting (60 s) - please wait ...
+[strata] still starting (80 s) - please wait ...
+[strata] still starting (100 s) - please wait ...
+[strata] still starting (120 s) - please wait ...
+[strata] still starting (140 s) - please wait ...
+[strata] still starting (160 s) - please wait ...
+[strata] still starting (180 s) - please wait ...
+[strata] still starting (200 s) - please wait ...
+[strata] still starting (220 s) - please wait ...
+[strata] still starting (240 s) - please wait ...
+[strata] still starting (260 s) - please wait ...
+[strata] still starting (280 s) - please wait ...
+[strata] still starting (300 s) - please wait ...
+[strata] the engine is running again
+[strata] thinking capped at 16 of max_tokens 32 to leave room for the answer (budget 32768)
+[strata] reading the prompt: 36 of 36 tokens, 1 s so far
+[strata] thinking: 6 of budget 16 (max 32) tokens, 5.6 tok/s, 2 s
+[strata] done: 16 tokens in 3 s (9.0 tok/s) (length, cancel=False)
+[strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+[strata] thinking capped at 32 of max_tokens 64 to leave room for the answer (budget 32768)
+[strata] reading the prompt: 2,269 of 2,269 tokens, 9 s so far
+[strata] thinking: 16 of budget 32 (max 64) tokens, 14.1 tok/s, 10 s
+[strata] thinking: 31 of budget 32 (max 64) tokens, 13.2 tok/s, 11 s
+[strata] thinking budget reached (32 tokens): wrapping up the thinking
+[strata] thinking: 49 of max 64 tokens, 12.3 tok/s, 13 s
+[strata] done: 64 tokens in 14 s (14.3 tok/s) (length, cancel=False)
+[strata] thinking capped at 128 of max_tokens 256 to leave room for the answer (budget 32768)
+[strata] reading the prompt: 54 of 54 tokens, 2 s so far
+[strata] thinking: 18 of budget 128 (max 256) tokens, 17.0 tok/s, 3 s
+[strata] thinking: 33 of budget 128 (max 256) tokens, 15.6 tok/s, 4 s
+[strata] thinking: 63 of budget 128 (max 256) tokens, 19.3 tok/s, 5 s
+[strata] thinking: 93 of budget 128 (max 256) tokens, 21.2 tok/s, 6 s
+[strata] thinking: 123 of budget 128 (max 256) tokens, 22.6 tok/s, 7 s
+[strata] thinking budget reached (128 tokens): wrapping up the thinking
+[strata] thinking: 145 of max 256 tokens, 15.6 tok/s, 11 s
+[strata] answering: 162 of max 256 tokens, 15.6 tok/s, 12 s
+[strata] answering: 192 of max 256 tokens, 16.8 tok/s, 13 s
+[strata] answering: 222 of max 256 tokens, 17.8 tok/s, 14 s
+[strata] answering: 252 of max 256 tokens, 18.6 tok/s, 15 s
+[strata] done: 256 tokens in 15 s (24.2 tok/s) (length, cancel=False)
+[strata] thinking capped at 128 of max_tokens 256 to leave room for the answer (budget 32768)
+[strata] reading the prompt: 55 of 55 tokens, 2 s so far
+[strata] thinking: 14 of budget 128 (max 256) tokens, 13.5 tok/s, 3 s
+[strata] thinking: 25 of budget 128 (max 256) tokens, 12.2 tok/s, 4 s
+[strata] thinking: 50 of budget 128 (max 256) tokens, 16.1 tok/s, 5 s
+[strata] thinking: 68 of budget 128 (max 256) tokens, 16.5 tok/s, 6 s
+[strata] thinking: 83 of budget 128 (max 256) tokens, 15.8 tok/s, 7 s
+[strata] thinking: 110 of budget 128 (max 256) tokens, 17.4 tok/s, 8 s
+[strata] thinking: 127 of budget 128 (max 256) tokens, 17.2 tok/s, 9 s
+[strata] thinking budget reached (128 tokens): wrapping up the thinking
+[strata] thinking: 145 of max 256 tokens, 12.8 tok/s, 13 s
+[strata] answering: 163 of max 256 tokens, 13.2 tok/s, 14 s
+[strata] done: 166 tokens in 14 s (16.9 tok/s) (stop, cancel=False)
+[strata] model unloaded after 3600 s idle; the next request loads it again
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

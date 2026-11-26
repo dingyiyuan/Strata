@@ -96,16 +96,17 @@ void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }
 // microcode - 1.8 GB/s against these rows' 33 GB/s on an EPYC 7452 (a 2.00 set decodes 3x slower on one card), 19-31 GB/s on Intel.
 // The rows are bit-identical, so taking them at every token count only changes the speed.
 static int min_tokens(int type) { return type == 21 ? 1 : type == 29 ? 1 : 2; }
+// impl 0: the AVX2 rows, 1: the AVX-512 rows, 2: the one-token rows (STRATA_CPU_IQ_OWN1, iq_own1_rows; one token only)
 static bool own_ok(int type, int impl) {
-    static std::once_flag once[2][32];
-    static bool ok[2][32];
+    static std::once_flag once[3][32];
+    static bool ok[3][32];
     const int k = type & 31;
     std::call_once(once[impl][k], [&] {
         ok[impl][k] = false;
         const ggml_type_traits_cpu* tc = ggml_get_type_traits_cpu((ggml_type) type);
         const ggml_type_traits_cpu* q8 = tc ? ggml_get_type_traits_cpu(tc->vec_dot_type) : nullptr;
         if (tc == nullptr || tc->vec_dot == nullptr || q8 == nullptr || q8->from_float == nullptr) return;
-        const int n = 1024, rows = 7;
+        const int n = impl == 2 ? 2304 : 1024, rows = 7;   // (impl 2: nine blocks, one full group of eight and a tail)
         const size_t rb = ggml_row_size((ggml_type) type, n), bb = ggml_type_size((ggml_type) type), ab = ggml_row_size(tc->vec_dot_type, n);
         uint64_t st = 0x9E3779B97F4A7C15ull + (uint64_t) type;
         auto next = [&st] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
@@ -123,6 +124,7 @@ static bool own_ok(int type, int impl) {
             }
         }
         for (int nt : {1, 2, 3, 4, 5, 6, 8, 16, 33}) {
+            if (impl == 2 && nt != 1) break;
             std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));
             std::vector<const void*> ap((size_t) nt);
             std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;
@@ -135,7 +137,8 @@ static bool own_ok(int type, int impl) {
                 p1[(size_t) t] = o1[(size_t) t].data();
                 for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
             }
-            if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
+            if (impl == 2) strata::kernels::cpu::iq_own1_rows(type, w.data(), rb, n, ap[0], p1[0], 0, rows);
+            else if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
             else strata::kernels::cpu::iq256x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
             for (int t = 0; t < nt; ++t)
                 if (std::memcmp(o0[(size_t) t].data(), o1[(size_t) t].data(), rows * sizeof(float)) != 0) {
@@ -214,7 +217,29 @@ static int use_iq256(int type, int nt) {
     return own_ok(type, 0) ? 1 : 0;
 }
 
+// STRATA_CPU_IQ_OWN1: ONE token of IQ2_XXS / IQ2_XS / IQ1_M on iq_own1_rows instead of ggml-cpu's dot (IQ2) or the AVX2
+// rows above (IQ1_M) - the same bits (own_ok checks it on this CPU), with the block's indices, signs and scales unpacked by
+// SIMD.  Only where there is no AVX-512 (those CPUs keep their rows).  STRATA_CPU_IQ_OWN1=0 turns it off.
+static bool use_own1(int type) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CPU_IQ_OWN1");
+        if (v != nullptr && v[0] == '0' && v[1] == 0) return false;
+        return ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c() && !ggml_cpu_has_avx512() &&
+               strata::kernels::cpu::cpu_avx2_ok() && !strata::kernels::cpu::cpu_avx512_ok() &&
+               !strata::kernels::cpu::cpu_avx512bw_ok();
+    }();
+    static const bool dbg1 = std::getenv("STRATA_CPU_IQ_OWN1_DBG") != nullptr;
+    const bool sup = strata::kernels::cpu::iq_own1_supported(type);
+    const bool chk = sup && own_ok(type, 2);
+    if (dbg1) std::fprintf(stderr, "ds4: OWN1 type %d on=%d supported=%d parity=%d -> %d\n", type, (int) on, (int) sup, (int) chk, (int) (on && chk));
+    return on && chk;
+}
+
 static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    if (nt == 1 && use_own1(type)) {
+        strata::kernels::cpu::iq_own1_rows(type, w, rb, n, act[0], out[0], r0, r1);
+        return;
+    }
     if (nt > 0) {
         const int impl = use_iq256(type, nt);
         if (impl == 2) {

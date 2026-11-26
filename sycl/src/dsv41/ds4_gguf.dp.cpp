@@ -210,6 +210,51 @@ void q8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint
     }
 }
 
+
+// STRATA_Q8_ROWS_FAST (default on): the same Q8_0 -> F16 rows, a block a work-item instead of an element a
+// work-item.  The old loop did a 64-bit division per element, reloaded the block's scale for each of its 32 values
+// and stored 2 bytes at a time; this one derives the row once per 32 values, reads the scale once and writes
+// 16-byte vectors.  The arithmetic is the same (a float scale times an int8, rounded to F16 with rte; or BF16), so
+// the outputs are bitwise what the element kernel gives.
+void q8_rows_kernel_blocks(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
+                           bool bf16) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int nb = k / 32;                                  // Q8_0 blocks in a row (k is a multiple of 32)
+    const size_t nblocks = (size_t)n * (size_t)nb;
+    const size_t stride = (size_t)item_ct1.get_group_range(2) * (size_t)item_ct1.get_local_range(2);
+    for (size_t b = (size_t)item_ct1.get_group(2) * (size_t)item_ct1.get_local_range(2) +
+                    (size_t)item_ct1.get_local_id(2);
+         b < nblocks; b += stride) {
+        const size_t r = b / (size_t)nb;
+        const int cb = (int)(b - r * (size_t)nb);
+        const uint8_t* p = w + r * ld + (size_t)cb * (size_t)kQ8Bytes;
+        const float d = (float)sycl::bit_cast<sycl::half, uint16_t>(*(const uint16_t*)p);
+        const int8_t* q = (const int8_t*)(p + 2);
+        uint16_t* o = dst + r * (size_t)k + (size_t)cb * 32;
+        for (int j = 0; j < 32; j += 8) {
+            float f[8];
+#pragma unroll
+            for (int t = 0; t < 8; ++t) f[t] = d * (float)q[j + t];
+            if (bf16) {
+#pragma unroll
+                for (int t = 0; t < 8; ++t) o[j + t] = strata::ds4::bf16_rn(f[t]);
+            } else {
+                sycl::vec<float, 8> fv(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                sycl::vec<sycl::half, 8> hv = fv.convert<sycl::half, sycl::rounding_mode::rte>();
+                *(sycl::vec<uint32_t, 4>*)(o + j) = sycl::bit_cast<sycl::vec<uint32_t, 4>>(hv);
+            }
+        }
+    }
+}
+
+void q8_rows_kernel_blocks_wrapper(const uint8_t* __restrict w, size_t ld, int k, int n, uint16_t* __restrict dst,
+                                   bool bf16) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+    queue.parallel_for(nr, [=](sycl::nd_item<3> item_ct1) { q8_rows_kernel_blocks(w, ld, k, n, dst, bf16); });
+}
+
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
 void q8_rows_kernel_wrapper(const uint8_t *__restrict w, size_t ld, int k,
                             int n, uint16_t *__restrict dst, bool bf16) {
@@ -2084,6 +2129,7 @@ bool mv(const x3::MvJob *jobs, int n, dpct::queue_ptr s) {
     return true;
 }
 
+
 void rows(const x3::Mat &m, uint16_t *dst, bool bf16, dpct::queue_ptr s) {
 #if defined(STRATA_METAL)
     if (!bf16 && m.raw != nullptr) {   // the prompt chunk's dense matrices: F16 rows for the MPP GEMM
@@ -2100,6 +2146,18 @@ void rows(const x3::Mat &m, uint16_t *dst, bool bf16, dpct::queue_ptr s) {
         return;
     }
     const size_t ld = row_stride(m);
+    static const bool fast = [] {
+        const char* e = std::getenv("STRATA_Q8_ROWS_FAST");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    if (m.fmt == kFmtQ8_0 && fast && (m.k % 32) == 0) {   // a block a work-item
+        const size_t nb = (size_t) m.n * (size_t) (m.k / 32);
+        const unsigned blocks = (unsigned) std::min<size_t>((nb + 255) / 256, 65535);
+        strata_ds4_launch(q8_rows_kernel_blocks_wrapper, blocks, 256, 0, s,
+                          (const uint8_t *)m.raw, ld, m.k, m.n, dst, bf16);
+        check("rows");
+        return;
+    }
     const size_t total = (size_t) m.n * (size_t) m.k;
     const unsigned blocks = (unsigned) std::min<size_t>((total + 255) / 256, 65535);
     if (m.fmt == kFmtQ8_0)
