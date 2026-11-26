@@ -232,16 +232,17 @@ void embed_kernel_wrapper(const uint16_t *__restrict rows, float *__restrict h,
 constexpr int kFinMax = 32;   // values a thread holds: len <= 32 * 256
 
 // kPack: the rounded rows packed to f.pdst (f.quant's cache format) instead of written to x or f.dst
-template <bool kPack>
 /*
 DPCT1110:134: The total declared local variable size in device function
 finish_kernel exceeds 128 bytes and may cause high register pressure. Consult
 with your hardware vendor to find the total register size available and adjust
 the code, or use smaller sub-group size to avoid high register pressure.
 */
-void finish_kernel(float *x, int len, long long stride, Finish f) {
+// [fusion] the body with the vector index passed in, so one launch can serve two finishes (finish_pair).
+template <bool kPack>
+void finish_vec(float *x, int len, long long stride, Finish f, int bvec) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    float *v = x + (long long)item_ct1.get_group(2) * stride;
+    float *v = x + (long long)bvec * stride;
     float r[kFinMax];
     const int nj = (len + kThreads - 1) / kThreads;
     float ss = 0.0f;
@@ -265,7 +266,7 @@ void finish_kernel(float *x, int len, long long stride, Finish f) {
     if (f.rd > 0) {
         const int r0 = len - f.rd;
         const int pos =
-            f.pos + (int)(item_ct1.get_group(2) / f.vpp) * f.pos_step;
+            f.pos + (int)(bvec / f.vpp) * f.pos_step;
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -330,7 +331,7 @@ runtimes. You may need to adjust the code.
     }
     if (kPack) {   // the same roundings, written as their codes and each group's scale (the readers' q * s: r exactly)
         const int g = f.quant == 2 ? 16 : 32;
-        uint8_t *pr = f.pdst + (long long)item_ct1.get_group(2) * f.pdst_stride;
+        uint8_t *pr = f.pdst + (long long)bvec * f.pdst_stride;
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -388,7 +389,7 @@ runtimes. You may need to adjust the code.
         }
     }
     uint16_t *d = f.dst != nullptr
-                      ? f.dst + (long long)item_ct1.get_group(2) * f.dst_stride
+                      ? f.dst + (long long)bvec * f.dst_stride
                       : nullptr;
 #pragma unroll
     for (int j = 0; j < kFinMax; ++j) {
@@ -399,6 +400,31 @@ runtimes. You may need to adjust the code.
         else if (!kPack) v[e] = r[j];
     }
 }
+
+
+template <bool kPack>
+void finish_kernel(float *x, int len, long long stride, Finish f) {
+    finish_vec<kPack>(x, len, stride, f,
+                      sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_group(2));
+}
+
+// [fusion] two finishes in one launch (both without the KV pack): grid = n0 + n1 vectors, the first n0 the first job.
+void finish_pair_kernel(float *x0, int len0, long long st0, Finish f0, int n0,
+                        float *x1, int len1, long long st1, Finish f1) {
+    const int b = (int) sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_group(2);
+    if (b < n0) finish_vec<false>(x0, len0, st0, f0, b);
+    else finish_vec<false>(x1, len1, st1, f1, b - n0);
+}
+
+void finish_pair_kernel_wrapper(float *x0, int len0, long long st0, Finish f0, int n0,
+                               float *x1, int len1, long long st1, Finish f1) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+    queue.parallel_for(nr, [=](sycl::nd_item<3> item_ct1) {
+        finish_pair_kernel(x0, len0, st0, f0, n0, x1, len1, st1, f1);
+    });
+}
+
 
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
 template <bool kPack>
@@ -4600,6 +4626,18 @@ void finish(float *x, int n_vec, int len, long long stride, const Finish &f,
                           x, len, stride, f);
     }
 }
+
+void finish_pair(float *x0, int n0, int len0, long long st0, const Finish &f0,
+                 float *x1, int n1, int len1, long long st1, const Finish &f1,
+                 dpct::queue_ptr s) {
+    if (n0 <= 0 || n1 <= 0 || f0.pdst != nullptr || f1.pdst != nullptr) {   // (the packed path keeps its own launch)
+        finish(x0, n0, len0, st0, f0, s);
+        finish(x1, n1, len1, st1, f1, s);
+        return;
+    }
+    strata_ds4_launch(finish_pair_kernel_wrapper, n0 + n1, kThreads, 0, s, x0, len0, st0, f0, n0, x1, len1, st1, f1);
+}
+
 
 void hc_mix(const float *h, const float *fn, int hcdim, int n_mix, int T,
             float eps, float *mixes, dpct::queue_ptr s) {

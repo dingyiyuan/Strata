@@ -64,6 +64,10 @@ struct Finish {
 };
 void finish(float *x, int n_vec, int len, long long stride, const Finish &f,
             dpct::queue_ptr s);
+/// [fusion] the two finishes in one launch (x0's n0 vectors first): same arithmetic, one dispatch.
+void finish_pair(float *x0, int n0, int len0, long long st0, const Finish &f0,
+                 float *x1, int n1, int len1, long long st1, const Finish &f1,
+                 dpct::queue_ptr s);
 
 /// Hyper-Connections, row t of each [T][..] array: mixes[t][m] = (h_flat . fn[m]) * rsqrt(mean(h_flat^2) + eps), then
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes

@@ -10242,6 +10242,15 @@ static bool fuse_swiglu_on() {
     }();
     return v;
 }
+
+// [fusion] DS4_FUSE_FINISH=0 turns off the paired q/kv finish launch (one dispatch a layer instead of two).
+static bool finish_pair_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("DS4_FUSE_FINISH");
+        return e == nullptr || e[0] != '0';
+    }();
+    return v;
+}
     bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err) {
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
             if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st)) {
@@ -13665,7 +13674,21 @@ static bool fuse_swiglu_on() {
         Finish fq;
         fq.w = l.q_norm;
         fq.eps = g.eps;
-        finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        Finish fk;              // [fusion] the kv finish rides in the same launch (it writes d.kvr and d.ext's window
+        fk.w = l.kv_norm;       // rows, both disjoint from what the q side touches)
+        fk.eps = g.eps;
+        fk.rd = g.rd;
+        fk.pos = (int) p0;
+        fk.freqs = freqs;
+        fk.quant = 1;
+        fk.dst = d.ext + (size_t) g.win * HD;
+        fk.dst_stride = HD;
+        if (finish_pair_on())
+            finish_pair(d.qr, T, g.q_lora, g.q_lora, fq, d.kvr, T, HD, HD, fk, s);
+        else {
+            finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+            finish(d.kvr, T, HD, HD, fk, s);
+        }
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
@@ -13681,16 +13704,7 @@ static bool fuse_swiglu_on() {
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
         ring_to_ext(l.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
-        Finish fk;
-        fk.w = l.kv_norm;
-        fk.eps = g.eps;
-        fk.rd = g.rd;
-        fk.pos = (int) p0;
-        fk.freqs = freqs;
-        fk.quant = 1;
-        fk.dst = d.ext + (size_t) g.win * HD;
-        fk.dst_stride = HD;
-        finish(d.kvr, T, HD, HD, fk, s);
+        if (!finish_pair_on()) finish(d.kvr, T, HD, HD, fk, s);   // ([fusion] normally done with the q side, above)
         if (!l.mtp) ext_to_ring(d.ext, l.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
         tmark(8);    // [lead] norms + q_a/kv done
         prof_mark(d, 11);   // [b1] attn norms + q/kv projections done
