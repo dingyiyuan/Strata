@@ -10222,6 +10222,26 @@ struct Model::Impl {
         }
         return true;
     }
+
+// [fusion-roi] 定位「每层那 ~24 个小 kernel 到底值多少」：把 swiglu 重复 N 次（幂等，结果不变），
+// 每 token 多 N*40 次发射 + N*40 次小 kernel 的设备开销。软测：DS4_DUP_EXTRA=N
+static int dup_extra() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_DUP_EXTRA");
+        return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+
+// [fusion] DS4_FUSE_SWIGLU=0 turns off folding the shared expert's swiglu into s2's Q8_0 rounding (one launch less a
+// layer; the bytes are identical by construction - same expression, same rounding).
+static bool fuse_swiglu_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("DS4_FUSE_SWIGLU");
+        return e == nullptr || e[0] != '0';
+    }();
+    return v;
+}
     bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err) {
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
             if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st)) {
@@ -13966,9 +13986,16 @@ struct Model::Impl {
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            // [fusion] s2's Q8_0 rounding reads silu(sg) * su directly (one launch instead of swiglu + quantize)
+            const bool fused = fuse_swiglu_on() && l.s2.fmt == gg::kFmtQ8_0;
+            if (!fused)
+                for (int rep = 0; rep <= dup_extra(); ++rep) swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             tmark(6);   // [lead] routing+shared done (host)
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            {   // ([fusion] sh is not materialized when the rounding folds the swiglu in)
+                x3::MvJob j2 = job(l.s2, fused ? d.su : d.sh, d.sh_out, T, FF, D);
+                if (fused) { j2.pre_g = d.sg; j2.pre_lim = g.lim; }
+                if (!mv(d, {j2}, err)) return false;
+            }
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {

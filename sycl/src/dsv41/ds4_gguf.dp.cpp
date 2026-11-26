@@ -450,6 +450,49 @@ struct QuantItems {
     float* d[kQuantItems];
     int n;
 };
+// [fusion] q8_quant's rounding, with the shared expert's swiglu folded in: the row it rounds is
+// silu(min(g, lim)) * clamp(u, -lim, lim) - the same expression swiglu() evaluates, in the same order - so the bytes
+// are the ones "swiglu(); q8_quant(.sh)" produced, from one launch.
+void q8_quant_swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, size_t ldx, int k, float lim,
+                            int8_t* __restrict__ q, float* __restrict__ d) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int r = item_ct1.get_group(1),
+              b = item_ct1.get_group(2) * kWarps + (item_ct1.get_local_id(2) >> 5),
+              lane = item_ct1.get_local_id(2) & 31;
+    if (b * 32 >= k) return;
+    const size_t at = (size_t) r * ldx + (size_t) b * 32 + lane;
+    float gv = g[at], uv = u[at];
+    if (lim > 0.0f) {
+        gv = sycl::fmin(gv, lim);
+        uv = sycl::fmin(sycl::fmax(uv, -lim), lim);
+    }
+    const float v = gv / (1.0f + sycl::native::exp(-gv)) * uv;
+    float am = sycl::fabs(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(
+        am, dpct::experimental::permute_sub_group_by_xor(0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
+                                                         am, o));
+    const float sc = am / 127.0f;
+    q[(size_t) r * k + (size_t) b * 32 + lane] =
+        (int8_t)(am > 0.0f ? sycl::vec<float, 1>{(v / sc)}.convert<int, sycl::rounding_mode::rte>()[0] : 0);
+    if (lane == 0) d[(size_t) r * (k / 32) + b] = sc;
+}
+
+void q8_quant_swiglu_kernel_wrapper(const float* __restrict g, const float* __restrict u, size_t ldx, int k, float lim,
+                                    int8_t* __restrict q, float* __restrict d) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+    queue.parallel_for(nr, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+        q8_quant_swiglu_kernel(g, u, ldx, k, lim, q, d);
+    });
+}
+
+void q8_quant_swiglu(const float* g, const float* u, size_t ldx, int rows, int k, float lim, int8_t* q, float* d,
+                     dpct::queue_ptr s) {
+    const dpct::dim3 grid((unsigned)((k / 32 + kWarps - 1) / kWarps), (unsigned)rows);
+    strata_ds4_launch(q8_quant_swiglu_kernel_wrapper, grid, kThreads, 0, s, g, u, ldx, k, lim, q, d);
+}
+
 void q8_quant_multi_kernel(QuantItems it) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int z = item_ct1.get_group(0);
@@ -2062,6 +2105,14 @@ bool mv(const x3::MvJob *jobs, int n, dpct::queue_ptr s) {
                 return false;
             }
             const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            if (q.pre_g != nullptr) {   // [fusion] silu(pre_g) * xf rounded straight into this job's scratch
+                q8_quant_swiglu(q.pre_g, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, q.pre_lim,
+                                sc->mq + at, sc->md + at / 32, s);
+                b.xq = sc->mq + at;
+                b.xd = sc->md + at / 32;
+                vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
+                continue;
+            }
             const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32);
             b.xq = QI.q[qi];
             b.xd = QI.d[qi];

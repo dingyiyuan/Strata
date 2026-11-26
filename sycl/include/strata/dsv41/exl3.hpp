@@ -64,6 +64,10 @@ struct MvJob {
     float alpha = 1.0f;
     int ncol = 1;
     size_t xf_cs = 0, xq_cs = 0, y_cs = 0;
+    // [fusion] the Q8_0 rounding reads silu(pre_g) * xf instead of xf (the shared expert's swiglu folded into it):
+    // the same expression swiglu() evaluates, so the rounded rows are the ones the two calls would have produced.
+    const float* pre_g = nullptr;
+    float pre_lim = 0.0f;
 };
 constexpr int kMaxMvJobs = 8;
 constexpr int kMaxMvCols = 16;   // a job's activations at most
