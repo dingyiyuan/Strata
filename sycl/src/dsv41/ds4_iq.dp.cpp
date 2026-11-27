@@ -612,8 +612,10 @@ template <int T, bool F = true> constexpr int kTabWords = F && Fast<T>::WORDS > 
 template <int T>
 constexpr bool kPersist = false;   // (HIP keeps the release grids)
 #else
+// [kernel] 8192 -> 2048: the 2 KiB grids (IQ2_XXS's 256 x uint64) were re-fetched from global memory for every block;
+// a work-group's share of shared memory is cheap at 2 KiB, so every codebook is kept there now (DS4_IQ_PERSIST_MIN=0 off).
 template <int T>
-constexpr bool kPersist = kTabWords<T> * 4 >= 8192;
+constexpr bool kPersist = kTabWords<T> * 4 >= (size_t) 2048;
 #endif
 
 template <int T, bool F = true>
