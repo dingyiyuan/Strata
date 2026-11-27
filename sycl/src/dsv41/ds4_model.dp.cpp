@@ -250,12 +250,19 @@ std::vector<int> cpu_list(const std::string& s) {   // "0-3,8,10-11"
     return v;
 }
 // each NUMA node's physical cores (the first logical CPU of each core), in order
+// DS4_CPU_SMT=1: the second hardware thread of every core as well (memory-bound rows gain from it).
+// (it was inside the _WIN32 branch only, so on Linux the lane took one logical CPU a core and the SMT siblings
+//  sat idle - measured 2026-11-27: 24 of the i9-13900K's 32 logical CPUs.)
+static bool cpu_smt() {
+    static const bool v = [] {
+        const char* e = std::getenv("DS4_CPU_SMT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
 std::vector<std::vector<int>> node_cores() {
 #if defined(_WIN32)
-    static const bool smt = [] {   // DS4_CPU_SMT=1: the second hardware thread of every core as well (memory-bound rows gain from it)
-        const char* v = std::getenv("DS4_CPU_SMT");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    const bool smt = cpu_smt();
     std::vector<std::vector<int>> nodes = os::node_cores(smt);
 #else
     std::vector<std::vector<int>> nodes;
@@ -266,7 +273,7 @@ std::vector<std::vector<int>> node_cores() {
         for (int c : cpu_list(cl)) {
             const std::vector<int> sib = cpu_list(
                 read_file("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list"));
-            if (sib.empty() || sib[0] == c) cores.push_back(c);
+            if (cpu_smt() || sib.empty() || sib[0] == c) cores.push_back(c);
         }
         if (!cores.empty()) nodes.push_back(cores);
     }
