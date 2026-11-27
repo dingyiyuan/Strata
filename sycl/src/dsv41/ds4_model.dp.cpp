@@ -12341,11 +12341,52 @@ static bool finish_pair_on() {
     // n tokens through windows of 16, the last one's logits_rows rows of logits
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
         logits_all = false;
+        // [night] DS4_PROF_PROMPT=1: this run's own stage table.  The window path's marks already exist, but the engine's
+        // table prints only every 64 tokens (one mark set is a layer, one collect is a window), so a prompt of a few
+        // windows - 121 tokens is 8 - never printed anything.  That is why `grep -c "^ds4 prof"` was 0 for short prompts.
+        static const bool prof_prompt = std::getenv("DS4_PROF_PROMPT") != nullptr;
+        double p0_ms[20] = {};
+        int64_t p0_layers = 0;
+        const double tw0 = now_ms();
+        if (prof_prompt) {
+            for (int i = 0; i < 20; ++i) p0_ms[i] = st.prof_ms[i];
+            p0_layers = st.prof_layers;
+        }
+        bool ok = true;
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
-            if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) return false;
+            if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) { ok = false; break; }
         }
-        return true;
+        if (prof_prompt) {   // (the stages are the deltas this run made: the counters live for the engine's whole life)
+            const double wall = now_ms() - tw0;
+            double d[20], sum = 0;
+            for (int i = 0; i < 20; ++i) { d[i] = st.prof_ms[i] - p0_ms[i]; sum += d[i]; }
+            static const char* sn2_[20] = {"between layers (device gaps)",
+                                           "attn tail (o_fin + wo + hc_post)",
+                                           "router + shared expert",
+                                           "experts gate/up",
+                                           "cpu-lane wait",
+                                           "experts down + post + pre copy",
+                                           "", "", "", "", "",
+                                           "attn: qkv projs + finish + ring",
+                                           "compressor + indexer",
+                                           "sparse attention",
+                                           "hc mix + split (attn)",
+                                           "hc pre_norm (attn)",
+                                           "hc mix + split (ffn)",
+                                           "hc pre_norm (ffn)",
+                                           "", ""};
+            std::fprintf(stderr,
+                         "ds4 prof prompt windows: %d tokens, %d windows, %lld layer-visits, wall %.1f ms, marked %.1f ms "
+                         "(%.0f%% of wall)\n",
+                         n, (n + kWin - 1) / kWin, (long long) (st.prof_layers - p0_layers), wall, sum,
+                         wall > 0 ? 100.0 * sum / wall : 0.0);
+            for (int i = 0; i < 20; ++i)
+                if (d[i] > 0.0)
+                    std::fprintf(stderr, "ds4 prof prompt  %-32s %9.2f ms %5.1f%%  %6.3f ms/token\n", sn2_[i], d[i],
+                                 sum > 0 ? 100.0 * d[i] / sum : 0.0, n > 0 ? d[i] / (double) n : 0.0);
+        }
+        return ok;
     }
     // the picked path took ms: the flow's predictions for the prompt's size class scaled by what it really takes (taken
     // / predicted), windows' time a window - running means
@@ -13664,7 +13705,9 @@ static bool finish_pair_on() {
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
         dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
+        prof_mark(d, 14);   // [night] the attn side's hc mix+split ends, its pre_norm begins
         hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        prof_mark(d, 15);   // [night] ... and ends (stage 11 beyond here is the qkv projs + finish + ring)
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
@@ -13951,7 +13994,9 @@ static bool finish_pair_on() {
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
                      d.f_pre, d.f_post, d.f_comb, s);
 #endif
+        prof_mark(d, 16);   // [night] the ffn side's hc mix+split ends, its pre_norm begins
         hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        prof_mark(d, 17);   // [night] ... and ends (stage 2 beyond here is the router + the shared expert)
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
