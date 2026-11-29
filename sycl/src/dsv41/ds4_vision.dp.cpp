@@ -426,6 +426,29 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// [vl-debug] DS4_VISION_DEBUG=1: the encode's stages each say whether their output is finite
+static bool vision_debug_on() {
+    static const bool v = [] { const char* e = std::getenv("DS4_VISION_DEBUG"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+static void vdbg(const char* tag, const float* d, size_t n, dpct::queue_ptr q) {
+    if (!vision_debug_on()) return;
+    const size_t k = std::min<size_t>(n, 4096);
+    std::vector<float> h(k);
+    q->memcpy(h.data(), d, k * 4).wait();
+    size_t nf = 0; float mx = 0;
+    for (float v : h) { if (!(v == v)) ++nf; else mx = std::max(mx, std::fabs(v)); }
+    std::fprintf(stderr, "vdbg %-26s n=%zu nan=%zu/%zu maxabs=%g v0=%g\n", tag, n, nf, k, mx, h[0]);
+}
+static void vdbg16(const char* tag, const uint16_t* d, size_t n, dpct::queue_ptr q) {
+    if (!vision_debug_on()) return;
+    const size_t k = std::min<size_t>(n, 4096);
+    std::vector<uint16_t> h(k);
+    q->memcpy(h.data(), d, k * 2).wait();
+    size_t nf = 0;
+    for (uint16_t u : h) { const uint16_t e = (uint16_t)(u >> 8 & 0x7f); if (e == 0x7f && (u & 0xff) != 0) ++nf; }
+    std::fprintf(stderr, "vdbg %-26s (bf16) n=%zu nan=%zu/%zu u0=0x%04x\n", tag, n, nf, k, h[0]);
+}
 }  // namespace
 
 template <class T>
@@ -593,8 +616,11 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         If the memory is not pageable, call wait() on event return by memcpy API
         to ensure synchronization behavior.
         */
+        // [vl-fix] h dies when this lambda returns: the copy MUST complete first, or the
+        // device reads freed memory (nondeterministic NaN in n1_/n2_/norm_ - the vision
+        // tower's outputs came back all-NaN from exactly this, 2026-11-29)
         VK(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(d, h.data(), n * 2)));
+            dpct::get_in_order_queue().memcpy(d, h.data(), n * 2).wait()));
         return true;
     };
     bool ok = up("vision.patch_embed.proj.weight", (size_t) D * 3 * P * P, pe_w_) &&
@@ -740,6 +766,16 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
             dpct::sync_barrier((dpct::event_ptr)copied_[k], cs)));
         return true;
     };
+    if (vision_debug_on()) {   // [vl-debug] every staged piece's host source, first 4096 u16: NaN count
+        for (size_t i = 0; i < pcs.size(); ++i) {
+            size_t nf = 0; const size_t k = std::min<size_t>(pcs[i].n, 4096);
+            for (size_t j = 0; j < k; ++j) {
+                const uint16_t u = pcs[i].host[j];
+                if ((u >> 8 & 0x7f) == 0x7f && (u & 0xff) != 0) ++nf;
+            }
+            if (nf != 0) std::fprintf(stderr, "vdbg piece %zu (%.1f MB): host NaN %zu/%zu\n", i, pcs[i].n * 2.0 / 1048576, nf, k);
+        }
+    }
     size_t pi = 0;   // the piece being used
     auto take = [&]() -> const uint16_t* {   // the next piece's slot, once its copy is in (the one after it started)
         const int k = (int) (pi % 2);
@@ -772,6 +808,7 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
               err)) return false;
     strata_ds4_launch(add_rows_kernel_wrapper, N, kT, 0, s, x_, nullptr, 0,
                       pe_b_, D);
+    vdbg("after patch embed x_", x_, (size_t) N * D, s);
 
     const float scale = 1.0f / std::sqrt((float) hd);
     const int qb = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, (size_t) qb_ * max_n_ / (size_t) N));
@@ -779,6 +816,14 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
         const uint16_t* wqkv = take();
         if (wqkv == nullptr) return false;
         const uint16_t *wo = wqkv + (size_t) H3 * D, *w1 = wo + (size_t) D * D, *w2 = w1 + (size_t) 2 * I * D;
+        if (l == 1) {   // [vl-debug] block 2 的输入与其 staged 权重全面查（声明后）
+            vdbg16("block2 input xn_", xn_, (size_t) N * D, s);
+            vdbg("block2 x_ pre-norm", x_, (size_t) N * D, s);
+            vdbg16("block2 staged wqkv", wqkv, (size_t) 3 * D * D, s);
+            vdbg16("block2 staged wo", wo, (size_t) D * D, s);
+            vdbg16("block2 staged w1", w1, (size_t) 2 * I * D, s);
+            vdbg16("block2 staged w2", w2, (size_t) D * I, s);
+        }
         strata_ds4_launch(rmsnorm_kernel_wrapper, N, kT, 0, s, x_, n1_[l], D,
                           g.eps, xn_);
         for (int r0 = 0; r0 < N; r0 += rb_) {
@@ -820,6 +865,11 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
         }
         strata_ds4_launch(rmsnorm_kernel_wrapper, N, kT, 0, s, x_, n2_[l], D,
                           g.eps, xn_);
+        if (l < 10 || l == g.layers - 1) {
+            char tag[40]; std::snprintf(tag, sizeof tag, "after block %d x_", l);
+            vdbg(tag, x_, (size_t) N * D, s);
+        }
+
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
             if (!gemm(h, w1, D, xn_ + (size_t)r0 * D, D, y_,
@@ -837,10 +887,14 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
     }
     strata_ds4_launch(rmsnorm_kernel_wrapper, N, kT, 0, s, x_, norm_, D, g.eps,
                       xn_);
+    vdbg16("final norm xn_", xn_, (size_t) N * D, s);
+    vdbg("final norm input x_", x_, (size_t) N * D, s);
+    vdbg16("norm_ weights", norm_, (size_t) D, s);
 
     // the aligner
     strata_ds4_launch(unfold_kernel_wrapper, L, kT, 0, s, xn_, gh, gw, M, D,
                       n_w, un_);
+    vdbg16("unfold un_", un_, (size_t) L * D * M * M, s);
     for (int o0 = 0; o0 < g.out; o0 += r1) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
@@ -852,6 +906,7 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
     }
     strata_ds4_launch(bias_act_kernel_wrapper, dpct::dim3(cdiv(g.out, kT), L),
                       kT, 0, s, y_, al1_b_, g.out, 1, a16_);
+    vdbg16("aligner1 a16_", a16_, (size_t) L * g.out, s);
     for (int o0 = 0; o0 < g.out; o0 += r2) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
@@ -863,6 +918,7 @@ bool VisionTower::encode(const uint8_t *rgb, int width, int height,
     }
     strata_ds4_launch(bias_act_kernel_wrapper, dpct::dim3(cdiv(g.out, kT), L),
                       kT, 0, s, y_, al2_b_, g.out, 0, outb_);
+    vdbg16("aligner2 outb_", outb_, (size_t) L * g.out, s);
     rows.resize((size_t) L * g.out);
     /*
     DPCT1124:597: cudaMemcpyAsync is migrated to asynchronous memcpy API. While

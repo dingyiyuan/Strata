@@ -13733,7 +13733,11 @@ static bool finish_pair_on() {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        if (finish_pair_on())
+        // [vl-fix] the fused finish_pair is wrong when this window carries picture rows (hidden x
+        // came back all-NaN with 16 image tokens, the router then picked expert 2147483647; 2026-11-29):
+        // fall back to the two separate launches the pre-fusion code ran - the same bits, one launch more.
+        const bool vl_win = wp.vl != 0;
+        if (finish_pair_on() && !vl_win)
             finish_pair(d.qr, T, g.q_lora, g.q_lora, fq, d.kvr, T, HD, HD, fk, s);
         else {
             finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
